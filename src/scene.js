@@ -1,4 +1,4 @@
-import {matchingCharacters} from './identity.js';
+import {matchingCharacters, briefCastHints} from './identity.js';
 
 function legacyFloorText(message) {
     if (!message || message.is_user || message.is_system || message.extra?.isSmallSys) return '';
@@ -94,7 +94,7 @@ export function archivePeople(summary) {
         .map(person => ({id:person.character_id, name:person.name, active:person.active}));
 }
 
-export async function optionalLooks(bridge, source, bindings = {}, useArchive = true, timeout = 1800) {
+export async function optionalLooks(bridge, source, bindings = {}, useArchive = true, timeout = 1800, brief) {
     if (!bridge?.fullInspector || !useArchive && !Object.keys(bindings).length) return [];
     let timer;
     const read = async () => {
@@ -120,9 +120,11 @@ export async function optionalLooks(bridge, source, bindings = {}, useArchive = 
         for (const [id, person] of historical) people.set(id,{id,name:person.name});
         const named = [...people.values()].map(person => ({...person, identity:bindings[person.id]}));
         // Candidate discovery keeps overlapping names so the final role check can detect ambiguity.
-        const relevant = named.filter(person => matchingCharacters([person],visible,source.speaker).length ||
+        const explicit = new Set(briefCastHints(brief).flatMap(text=>matchingCharacters(named,text)));
+        const relevant = named.filter(person=>explicit.has(person.id) || matchingCharacters([person],visible,source.speaker).length ||
             (source.earlierInReply && matchingCharacters([person],source.earlierInReply).length))
-            .sort((a,b) => Number(b.identity?.type === 'fan') - Number(a.identity?.type === 'fan'));
+            .sort((a,b)=>Number(explicit.has(b.id))-Number(explicit.has(a.id)) +
+                (Number(b.identity?.type==='fan')-Number(a.identity?.type==='fan'))*0.5);
         const results = await Promise.all(relevant.slice(0,12).map(async ({id,name,identity}) => {
             const fan = identity?.type === 'fan' ? identity : undefined;
             const live = current ? await bridge.fullInspector(id) : null;

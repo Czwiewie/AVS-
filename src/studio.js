@@ -1,20 +1,27 @@
 import {RECIPE_ROUTES, recipeRoute, snapshotRecipe, readRecipe, decodeRecipeFile, encodeRecipeFile, comparableRecipe} from './recipes.js';
 import {comicPanelOptions} from './comics.js';
 import {createComicView} from './comic-view.js';
+import {createComicHistory} from './comic-history.js';
 import {SHOT_FIELDS, SHOT_ROLE_FIELDS, SHOT_ACTION_FIELDS, SHOT_SIDES, SHOT_DEPTHS, normalizeShot} from './shots.js';
 import {NAI_REFERENCE_DEFAULTS, prepareNaiPortrait} from './nai-reference.js';
 import {archiveScope, publicSource, suggestedIdentity} from './identity.js';
+import {adaptedDrawingCard, fandomCardKey, mergeFandomLooks, readDrawingCanon, withoutFandom} from './fandom.js';
 import {sourceAt, prose, optionalLooks, priorContext, archivePeople, passageRanges, withPassage} from './scene.js';
-import {MODELS, MODEL_NAMES, OFFICIAL_NAI, IMAGE_PATHS, STYLE_FIELDS, SAMPLERS, DRAW_DEFAULTS, knownNaiModel, isGptImageModel, endpoint, extractStyle, planScene, planComic, generate, drawOptions, compileImagePrompt, makeImageRequest, identityImageLimit, availableModels} from './api.js';
+import {MODELS, MODEL_NAMES, OFFICIAL_NAI, IMAGE_PATHS, STYLE_FIELDS, SAMPLERS, DRAW_DEFAULTS, knownNaiModel, isGptImageModel, endpoint, extractStyle, searchFandom, planScene, planComic, scanComicArt, generate, drawOptions, compileImagePrompt, makeImageRequest, identityImageLimit, supportsStyleImage, availableModels} from './api.js';
 import {NATIVE_IMAGE_PROVIDERS, nativeImageOptions} from './image-providers.js';
 import {pictureLibrary} from './library.js';
 import {createAcademyFeedback} from './theme.js';
 import {chatPresetManager, presetNames, visionPreset} from './presets.js';
 import {workshopPanel, CANVASES} from './panel.js';
+import {DRAW_BRIEF_FIELDS, readDrawBrief} from './planning.js';
+import {readArtistString} from './anime-art.js';
+import {artistSourceFor, decodeArtistFile} from './artist-sources.js';
+import {importComfyWorkflow, comfyWorkflowChoices, validateComfyWorkflow, testComfyConnection} from './comfyui.js';
+import {createChatArtView} from './chat-art.js';
 
 export function installStudio(host, owner, kind, css) {
     const {document, Option, MutationObserver, Image, URL} = host;
-    const slot = '__AVS_ILLUSTRATION_STUDIO__', legacy = '__AVS_VISUAL_WORKSHOP_R2__', version = '1.2.13';
+    const slot = '__AVS_ILLUSTRATION_STUDIO__', legacy = '__AVS_VISUAL_WORKSHOP_R2__', version = '1.2.24';
     const existing = host[slot];
     if (existing) {
         const order = version.localeCompare(existing.version ?? '', 'en', {numeric:true});
@@ -46,13 +53,14 @@ export function installStudio(host, owner, kind, css) {
         viewportStyle.remove();
     });
     const id = 'avs-illustration-studio';
-    const defaults = {visionBase:'https://api.openai.com/v1', visionModel:'', naiBase:OFFICIAL_NAI,
+    const defaults = {visionBase:'https://api.openai.com/v1', visionModel:'', fandomSearchModel:'', naiBase:OFFICIAL_NAI,
+        comfyBase:'http://127.0.0.1:8188',comfyPromptMode:'tags',
         naiModel:MODELS[0], imageProvider:'official', otherProtocol:'openai', otherBase:'', otherModel:'', otherSize:'auto', otherReply:'default',
         grokBase:NATIVE_IMAGE_PROVIDERS.grok.base, grokModel:'grok-imagine-image-2.0', grokAspect:'2:3', grokResolution:'1K', grokQuality:'auto',
         geminiBase:NATIVE_IMAGE_PROVIDERS.gemini.base, geminiModel:'gemini-nano-banana-2.1', geminiAspect:'2:3', geminiResolution:'1K'};
     const nativeProtocols = Object.keys(NATIVE_IMAGE_PROVIDERS);
-    const keyKinds = ['vision','nai','other',...nativeProtocols];
-    const styleNames = {line:'线条（仅保存）', color:'局部色彩', light:'辅助光', rendering:'渲染（仅保存）', composition:'构图（仅保存）'};
+    const keyKinds = ['vision','nai','other','comfy',...nativeProtocols];
+    const styleNames = {line:'线条',color:'色彩',light:'明暗与光照',rendering:'上色与材质',composition:'画面疏密'};
     const builtInPresets = [
         {id:'portrait', name:'剧情竖幅', draw:{width:832,height:1216}},
         {id:'landscape', name:'宽幅场景', draw:{width:1344,height:768}},
@@ -62,10 +70,13 @@ export function installStudio(host, owner, kind, css) {
     const feedback = createAcademyFeedback(host);
     const uniqueId = () => host.crypto.randomUUID?.() ?? Array.from(host.crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8,'0')).join('');
     const temporaryPictures = new Map();
+    const fandomCache = new Map();
     let dialog, observer, entry, job, phase, activePage = 'draw', disposed = false, refreshVersion = 0;
     let previewUrl, historyUrl, detail, previewRow, rows = [], draftAnchor = null;
+    let historyRows = [], historyOffset = 0, historyVersion = 0, historyManaging = false;
     let pickedPassage, pickingSource, retrySource, passageStart = -1;
-    let lastNaiPortrait, draftStyle;
+    let briefSource, briefRetry;
+    let lastNaiPortrait, draftStyle, draftUserDirected = false;
     const thumbnailUrls = [];
     const roleBindings = new WeakMap();
     let identityRequest = 0, identityPreview = 0, identityPeople = [], identityScope = '', suggested = null;
@@ -78,9 +89,13 @@ export function installStudio(host, owner, kind, css) {
         host,field,library:pictures,uniqueId,
         isActive:() => dialog?.open && activePage === 'comic' && !disposed,
         busy:() => !!job,sceneSelection,matches,requestPlan:compileComic,renderImage:drawComicPanel,
+        scanArt:scanComicPageArt,autoScan:()=>checked('comicAutoScan'),
         generationOptions:comicGenerationOptions,run,stage,status:setStatus,
         confirm:feedback.confirm,download:downloadBlob
     });
+    const chatArt = createChatArtView({host,field,context,busy:()=>!!job,uniqueId,confirm:feedback.confirm});
+    const comicHistory = createComicHistory({host,field,library:pictures,confirm:feedback.confirm,
+        download:downloadBlob,writeDetails:writeImageDetails,changed:()=>comicView.invalidate(),insert:chatArt.open});
     function setStatus(message, level = 'info') {
         field('status').textContent = message;
         field('status').dataset.level = level;
@@ -149,7 +164,8 @@ export function installStudio(host, owner, kind, css) {
         save();
     }
     function currentProtocol() {
-        return text('imageProvider') === 'official' ? 'nai' : text('otherProtocol') || 'openai';
+        const provider=text('imageProvider');
+        return provider==='other' ? text('otherProtocol') || 'openai' : provider==='comfy' ? 'comfy' : 'nai';
     }
     function thirdPartyNaiModel() {
         if (text('imageProvider') === 'other' && !nativeProtocols.includes(currentProtocol())) return knownNaiModel(text('otherModel'));
@@ -176,8 +192,11 @@ export function installStudio(host, owner, kind, css) {
         const protocol = currentProtocol(), native = nativeProtocols.includes(protocol);
         const generic = other && protocol === 'openai';
         const nai = protocol === 'nai';
+        const comfy = protocol === 'comfy';
         const explicitModel = thirdPartyNaiModel();
-        field('officialConnection').hidden = other;
+        field('officialConnection').hidden = other || comfy;
+        field('comfyConnection').hidden = !comfy;
+        field('expertRecipeBox').hidden = comfy;
         field('otherConnection').hidden = !other;
         field('compatibleConnection').hidden = native;
         for (const kind of nativeProtocols) field(kind + 'Connection').hidden = protocol !== kind;
@@ -201,19 +220,20 @@ export function installStudio(host, owner, kind, css) {
             button.setAttribute('aria-pressed', String(button.dataset.naiModel === selected));
         }
         field('canvasRow').hidden = !nai;
-        field('seedRow').hidden = !nai;
-        field('naiReferencePanel').hidden = other;
+        field('seedRow').hidden = !nai && !comfy;
+        field('naiReferencePanel').hidden = other || comfy;
         field('naiReference45').hidden = selected !== MODELS[0];
         field('naiReference5').hidden = selected !== MODELS[1];
         for (const detail of dialog.querySelectorAll('[data-nai-only]')) detail.hidden = !nai;
-        field('otherDraw').hidden = !other;
-        field('otherDraw').textContent = other
+        field('otherDraw').hidden = !other && !comfy;
+        field('otherDraw').textContent = comfy ? 'ComfyUI · '+(settings().comfyWorkflow?.name || '请在「连接」导入工作流') : other
             ? (native ? modelLabel(text(protocol + 'Model')) + ' · ' + text(protocol + 'Aspect') + ' · ' + text(protocol + 'Resolution')
                 : '其它生图 API · ' + (text('otherModel') || '请在连接页选择模型') +
                     (generic ? ' · 画幅：' + (text('otherSize') === 'auto' ? '自动' : text('otherSize')) : ''))
             : '';
         drawLabels();
         syncRecipes();
+        syncArtistChoice();
     }
     function readConnections({vision = false, image = false, persist = false} = {}) {
         const stored = settings();
@@ -221,10 +241,16 @@ export function installStudio(host, owner, kind, css) {
         const other = connection.imageProvider === 'other';
         for (const kind of keyKinds) connection[kind + 'Key'] = text(kind + 'Key');
         connection.imageProtocol = currentProtocol();
-        const imageKind = nativeProtocols.includes(connection.imageProtocol) ? connection.imageProtocol : other ? 'other' : 'nai';
+        connection.artistString = currentArtist();
+        const imageKind = connection.imageProtocol==='comfy' || nativeProtocols.includes(connection.imageProtocol) ?
+            connection.imageProtocol : other ? 'other' : 'nai';
         connection.imageBase = connection[imageKind + 'Base'];
         connection.imageKey = connection[imageKind + 'Key'];
         connection.imageModel = connection[imageKind + 'Model'];
+        if (imageKind==='comfy') {
+            connection.comfyWorkflow = settings().comfyWorkflow;
+            connection.imageModel = connection.comfyWorkflow?.name;
+        }
         if (vision || (persist && connection.visionBase)) endpoint(connection.visionBase,'/chat/completions');
         if (image || (persist && connection.imageBase)) endpoint(connection.imageBase,IMAGE_PATHS[connection.imageProtocol]);
         if (vision && checked('useVisionPreset')) {
@@ -271,6 +297,100 @@ export function installStudio(host, owner, kind, css) {
         return saved.styles;
     }
     function activeStyle() { return savedStyles().find(style => style.id === settings().selectedStyle); }
+    const comfyFields = {positive:'comfyPositive',negative:'comfyNegative',output:'comfyOutput'};
+    function showComfyWorkflow(workflow) {
+        field('comfyBindings').hidden = !workflow;
+        field('comfyStatus').textContent = workflow ? workflow.name+' · '+Object.keys(workflow.graph).length+' 个节点' :
+            '请在 ComfyUI 导出 API 格式 JSON。尺寸、采样器和模型使用工作流中的设置。';
+        if (!workflow) return;
+        const choices=comfyWorkflowChoices(workflow);
+        const options={positive:choices.positive,negative:choices.negative,output:choices.outputs};
+        const defaults={positive:'请选择正面节点',negative:'沿用工作流',output:'自动读取回图'};
+        for (const [key,name] of Object.entries(comfyFields)) {
+            const select=field(name);
+            select.replaceChildren(new Option(defaults[key],''),...options[key].map(row=>new Option(row.label,row.id)));
+            select.value=workflow[key];
+        }
+        if (!workflow.positive) field('comfyBindings').open=true;
+    }
+    async function importComfyFile(file) {
+        if (file.size>2*1024*1024) throw Error('工作流 JSON 超过 2 MiB。');
+        const workflow=importComfyWorkflow(await file.text(),file.name.replace(/\.json$/i,''));
+        if (disposed || !dialog.open) return;
+        settings().comfyWorkflow=workflow;
+        save();
+        showComfyWorkflow(workflow);
+        syncImageFields();
+        setStatus(workflow.positive ? '工作流已导入。' : '工作流已导入，请选择正面提示词节点。');
+    }
+    const savedArtists = () => Array.isArray(settings().artistStrings) ? settings().artistStrings : [];
+    const findArtist = id => savedArtists().find(artist=>artist.id===id);
+    const currentArtist = () => findArtist(settings().artistByProtocol?.[currentProtocol()]);
+    const editedArtist = () => findArtist(text('artistEdit'));
+    function activeArtistStyle() {
+        const artist = currentArtist();
+        return artist ? {name:artist.name,artist} : null;
+    }
+    function syncArtistChoice() {
+        const select = field('artistChoice'), artist = currentArtist(), protocol = currentProtocol();
+        select.replaceChildren(new Option('关闭 · 默认画风',''),...savedArtists().map(row=>new Option(row.name,row.id)));
+        select.value = artist?.id ?? '';
+        const source = artistSourceFor(protocol,selectedNaiModel()), browse = field('artistBrowse');
+        browse.href = source.href;
+        browse.title = '在新标签页打开' + source.name;
+        browse.setAttribute('aria-label','选择画师串，在新标签页打开'+source.name);
+        field('defaultArtNote').hidden = !!artist;
+        field('defaultArtNote').textContent = drawingStyle()?.reference ? '画风 · 所选参考' : '默认画风 · 碧蓝航线式二维立绘';
+        field('sendNaiStyleRow').hidden = !!artist || protocol!=='nai' || !drawingStyle()?.imageId;
+        const note = field('artistModeNote');
+        note.hidden = !artist;
+        field('applyStyleGroup').hidden = !!artist;
+        note.textContent = protocol==='nai' ? '已锁定画师串。NovelAI 自动质量标签暂停。' :
+            '已锁定画师串的画风和格式。';
+    }
+    function setArtistChoice(id) {
+        (settings().artistByProtocol ??= {})[currentProtocol()] = id;
+        save();
+        syncArtistChoice();
+    }
+    function showArtistEditor(id,draft) {
+        const artist = findArtist(id), select = field('artistEdit');
+        select.replaceChildren(new Option('新建画师串',''),...savedArtists().map(row=>new Option(row.name,row.id)));
+        select.value = artist?.id ?? '';
+        for (const [name,key] of [['artistName','name'],['artistPositive','positive'],['artistNegative','negative']]) {
+            field(name).value = (draft ?? artist)?.[key] ?? '';
+        }
+        syncArtistEditorButtons();
+    }
+    function syncArtistEditorButtons() {
+        for (const key of ['artistUpdate','artistDelete']) field(key).disabled = !!job || !editedArtist();
+    }
+    function saveArtist(replace) {
+        const data = readArtistString({name:text('artistName'),positive:field('artistPositive').value,negative:field('artistNegative').value});
+        const existing = replace ? editedArtist() : null;
+        if (replace && !existing) throw Error('请先选择要更新的画师串。');
+        const entry = {...data,id:existing?.id ?? uniqueId()};
+        settings().artistStrings = existing ? savedArtists().map(row=>row.id===entry.id ? entry : row) : [...savedArtists(),entry];
+        if (existing) {
+            save();
+            syncArtistChoice();
+        } else setArtistChoice(entry.id);
+        showArtistEditor(entry.id);
+        setStatus(existing ? '已更新画师串。' : '已保存并启用「'+entry.name+'」。');
+    }
+    async function deleteArtist() {
+        const entry = editedArtist();
+        if (!entry || !await feedback.confirm('删除画师串「'+entry.name+'」？',{title:'删除画师串',accept:'删除',danger:true})) return;
+        const saved = settings();
+        saved.artistStrings = savedArtists().filter(row=>row.id!==entry.id);
+        for (const [protocol,id] of Object.entries(saved.artistByProtocol ?? {})) {
+            if (id===entry.id) delete saved.artistByProtocol[protocol];
+        }
+        save();
+        syncArtistChoice();
+        showArtistEditor();
+        setStatus('已删除画师串。');
+    }
     const activeRecipeRoute = () => recipeRoute({imageProtocol:currentProtocol(),imageProvider:text('imageProvider')});
     function drawingStyle() {
         const accents = settings().recipeAccents ?? {};
@@ -294,15 +414,19 @@ export function installStudio(host, owner, kind, css) {
         for (const key of STYLE_FIELDS) field('style-' + key).value = selected?.[key] || '';
         const effective = drawingStyle();
         field('styleLink').textContent = effective ? '画风 · ' + effective.name : '选择或上传画风';
+        syncArtistChoice();
     }
     function addStyle(style, replace) {
         const saved = settings(), list = savedStyles();
         const previous = replace ? activeStyle() : null;
-        const row = {...style, id:previous?.id || uniqueId()};
+        const row = {...previous,...style, id:previous?.id || uniqueId()};
         const index = list.indexOf(previous);
         if (index >= 0) list[index] = row;
         else list.push(row);
         saved.selectedStyle = row.id;
+        draftStyle = undefined;
+        clearRecipeStyle();
+        field('applyStyle').checked = true;
         save();
         populateStyles();
     }
@@ -312,7 +436,7 @@ export function installStudio(host, owner, kind, css) {
         if (!name || ![positive, negative, ...Object.values(traits)].some(Boolean)) {
             throw Error('请为画风命名，并填写至少一项美术特征或提示词。');
         }
-        addStyle({name, ...traits, positive, negative}, replace);
+        addStyle({name, ...traits, positive, negative, reference:true}, replace);
         notify(replace ? '已更新画风。' : '已保存新画风。');
     }
 
@@ -557,7 +681,7 @@ export function installStudio(host, owner, kind, css) {
     }
     function pictureLabel(row) {
         return row.model ? [
-            modelLabel(row.model), (row.resultSize?.width ?? row.draw.width) + '×' + (row.resultSize?.height ?? row.draw.height), row.seed == null ? '' : '种子 ' + row.seed, row.styleName
+            modelLabel(row.model), (row.resultSize ?? row.draw) ? (row.resultSize?.width ?? row.draw?.width) + '×' + (row.resultSize?.height ?? row.draw?.height) : '', row.seed == null ? '' : '种子 ' + row.seed, row.styleName
         ].filter(Boolean).join(' · ') : '旧版预览';
     }
     const versionSeries = row => row?.id ? rows.filter(item =>
@@ -588,7 +712,7 @@ export function installStudio(host, owner, kind, css) {
         image.src = next;
         link.href = next;
         link.download = portraitFile(row);
-        field(history ? 'historyMeta' : 'caption').textContent = floorLabel(row.index) +
+        field(history ? 'historyMeta' : 'caption').textContent = (row.title ? row.title+' · ' : '')+floorLabel(row.index) +
             (row.passage ? ' · ' + row.passage.text.replace(/\s+/g,' ').slice(0,32) : '') + ' · ' + pictureLabel(row);
     }
     function changePreviewVersion(offset) {
@@ -600,29 +724,63 @@ export function installStudio(host, owner, kind, css) {
     function clearThumbnails() {
         for (const url of thumbnailUrls.splice(0)) URL.revokeObjectURL(url);
     }
-    function renderHistory() {
-        if (activePage !== 'gallery') return;
+    async function loadImageHistory(preferred=detail?.id) {
+        const version = ++historyVersion;
+        field('historyLabel').textContent = '读取插图库…';
+        try {
+            const limit = 24;
+            const temporary = [...temporaryPictures.values()].flat().sort((a,b)=>b.date-a.date);
+            const local = temporary.slice(historyOffset,historyOffset+limit);
+            const saved = await pictures.listHistory('image',Math.max(0,historyOffset-temporary.length),limit-local.length);
+            if (!field('imageLibrary').open || version!==historyVersion) return;
+            historyRows = [...local,...saved.rows];
+            if (!historyRows.length && historyOffset) {
+                historyOffset=Math.max(0,historyOffset-limit);
+                return loadImageHistory();
+            }
+            field('imageHistoryPrev').hidden = !historyOffset;
+            field('imageHistoryNext').hidden = !saved.more;
+            if (temporary.length>historyOffset+limit) field('imageHistoryNext').hidden = false;
+            renderHistory(preferred);
+        } catch(error) {
+            if (!field('imageLibrary').open || version!==historyVersion) return;
+            if (historyOffset) field('historyLabel').textContent = '无法读取插图库 · '+error.message;
+            else {
+                historyRows = [...temporaryPictures.values()].flat().slice(0,24);
+                field('imageHistoryPrev').hidden = true;
+                field('imageHistoryNext').hidden = true;
+                renderHistory(preferred);
+                field('historyLabel').textContent = '无法读取本机插图库 · '+error.message;
+            }
+        }
+    }
+    function renderHistory(preferred) {
+        if (!field('imageLibrary').open) return;
         clearThumbnails();
-        field('historyLabel').textContent = rows.length ? '最近 ' + rows.length + ' 张 · 点击查看或载入参数' : '此画面还没有保存的插画。';
-        const cards = rows.map((row,index) => {
+        field('historyLabel').textContent = historyRows.length ? '选择插画查看原图' : '还没有保存的插画。';
+        const cards = historyRows.map((row,index) => {
             const button = document.createElement('button');
             button.type = 'button';
             const thumb = document.createElement('img'), label = document.createElement('span');
             thumb.alt = ''; thumb.loading = 'lazy';
             const url = URL.createObjectURL(row.blob); thumbnailUrls.push(url); thumb.src = url;
-            label.textContent = row.date ? (row.seed == null ? '图 ' + (index+1) : '种子 ' + row.seed) : '旧版预览';
+            label.textContent = row.title || (row.date ? floorLabel(row.index) : '旧版预览');
             button.title = row.date ? new Date(row.date).toLocaleString() : '旧版预览';
             button.append(thumb,label);
-            button.onclick = () => inspect(row);
+            button.onclick = () => {
+                if (historyManaging) return;
+                inspect(historyRows[index]);
+                field('historyDetail').scrollIntoView({block:'start'});
+            };
             return button;
         });
         field('history').replaceChildren(...cards);
-        inspect(detail && rows.includes(detail) ? detail : rows[0]);
+        inspect(historyRows.find(row=>row.id===preferred) ?? historyRows[0]);
         refreshComparison();
     }
     function refreshComparison() {
         const box = field('compareBox');
-        box.hidden = rows.length < 2;
+        box.hidden = historyRows.length < 2;
         for (const [position, defaultIndex] of [['Left',0], ['Right',1]]) {
             const select = field('compare' + position);
             const selection = select.selectedOptions[0]?.dataset.generation;
@@ -631,9 +789,9 @@ export function installStudio(host, owner, kind, css) {
                 field('compare' + position + 'Image').removeAttribute('src');
                 continue;
             }
-            const options = rows.map((row, index) => {
-                const option = new Option('图 ' + (index + 1) + ' · ' + pictureLabel(row), String(index));
-                option.dataset.generation = row.id ?? 'legacy';
+            const options = historyRows.map((row,index) => {
+                const option = new Option((row.title || '图 '+(index+1))+' · '+pictureLabel(row),String(index));
+                option.dataset.generation = row.id;
                 return option;
             });
             select.replaceChildren(...options);
@@ -642,54 +800,83 @@ export function installStudio(host, owner, kind, css) {
         }
     }
     function renderComparison(position) {
-        const index = Number(field('compare' + position).value);
-        const row = rows[index];
+        const index = Number(field('compare'+position).value);
+        const row = historyRows[index];
         if (!thumbnailUrls[index] || !row) return;
-        field('compare' + position + 'Image').src = thumbnailUrls[index];
-        field('compare' + position + 'Caption').textContent = pictureLabel(row);
+        field('compare'+position+'Image').src = thumbnailUrls[index];
+        field('compare'+position+'Caption').textContent = pictureLabel(row);
+    }
+    function originalHistorySource(row) {
+        if (!row) return;
+        if (row.source==='manual') return {key:'manual',text:'',index:null};
+        try {
+            const source = sourceAt(context(),row.index);
+            if (source.key===row.source && source.text===row.text) {
+                return row.passage ? withPassage(source,row.passage) : source;
+            }
+        } catch {}
+    }
+    function openHistorySource(row) {
+        const source = originalHistorySource(row);
+        if (!source) throw Error('请先打开此插画的原聊天和原回复版本。');
+        field('imageLibrary').close();
+        field('mode').value = source.index === null ? 'manual' : 'scene';
+        if (source.index!==null) field('floor').value = String(source.index);
+        pickedPassage = source.passage ? source : null;
+        showSource(source);
+        return source;
     }
     function inspect(row) {
         detail = row;
-        paintPreview(row, true);
-        field('reuse').hidden = !row?.plan;
-        field('redrawHistory').hidden = !row?.plan;
-        field('recipeCompare').hidden = !comparableRecipe(row,readConnections());
+        paintPreview(row,true);
+        const editable = !!row?.plan && !!originalHistorySource(row);
+        field('reuse').hidden = !editable || row?.imageProtocol==='comfy';
+        field('redrawHistory').hidden = !editable;
+        field('recipeCompare').hidden = !editable || !comparableRecipe(row,readConnections());
         field('removeImage').hidden = !row?.id;
-        const box = field('metadataBox');
-        box.hidden = !row?.plan;
-        if (box.hidden) return;
+        field('imageName').value = row?.title ?? '';
+        if (row) writeImageDetails(row,field('metadataValues'),field('metadataPrompt'));
+    }
+    function writeImageDetails(row,values,prompt) {
         const native = NATIVE_IMAGE_PROVIDERS[row.imageProtocol];
-        const params = native ? [['接口',native.label],['画幅比例',row.nativeOptions?.aspect],
-            ['分辨率',row.nativeOptions?.resolution],...(row.nativeOptions?.quality ? [['画质',row.nativeOptions.quality]] : [])]
-            : row.imageProtocol === 'openai' ? [['接口','OpenAI 兼容'], ['请求画幅',row.otherSize],
-                ['请求回图格式',row.otherReply === 'b64_json' ? 'Base64' : '服务商默认']] : [
-            ['采样器',SAMPLERS[row.draw.sampler]], ['步数',row.draw.steps],
-            ['引导强度',row.draw.scale], ['CFG Rescale',row.draw.rescale],
-            ['自动质量标签',row.draw.quality ? '开启' : '关闭']
-        ];
+        const draw = row.draw ?? {};
+        const params = [['模型',row.model && modelLabel(row.model)], ['种子',row.seed],
+            [row.artistString ? '画师串' : '画风',row.artistString?.name ?? row.styleName],
+            ['画风使用方式',row.styleReferenceMode],
+            ['原作资料',row.fandomSources?.map(item=>item.name+' '+item.url).join('\n')],
+            ['回图尺寸',row.resultSize && row.resultSize.width+'×'+row.resultSize.height]];
+        if (native) params.push(['接口',native.label],['画幅比例',row.nativeOptions?.aspect],['分辨率',row.nativeOptions?.resolution],
+            ['画质',row.nativeOptions?.quality]);
+        else if (row.imageProtocol==='openai') params.push(['接口','OpenAI 兼容'],['请求画幅',row.otherSize],
+            ['请求回图格式',row.otherReply==='b64_json' ? 'Base64' : '服务商默认']);
+        else if (row.imageProtocol==='comfy') params.push(['接口','ComfyUI'],
+            ['提示词格式',row.comfyPromptMode==='prose' ? '自然语言' : '标签']);
+        else if (row.model) params.push(['接口','NovelAI'],['请求尺寸',draw.width && draw.width+'×'+draw.height],
+            ['采样器',SAMPLERS[draw.sampler] ?? draw.sampler],['步数',draw.steps],['引导强度',draw.scale],
+            ['CFG Rescale',draw.rescale],['自动质量标签',draw.quality==null ? null : draw.quality?'开启':'关闭']);
         if (row.recipeComparison) params.push(['出图方式','原镜头 · 当前参数对照']);
-        if (row.identityImages?.length) params.push([row.naiReference ? 'NAI 精确角色参考' : '人物参考图',row.identityImages.join('、')]);
-        if (row.naiReference) params.push(['精确参考强度',row.model === MODELS[1] ?
-            row.naiReference.strength5 : row.naiReference.strength45]);
-        if (row.naiReference && row.model === MODELS[0]) params.push(['精确参考保真度',row.naiReference.fidelity45]);
-        if (row.requestPlan?.shot) {
-            params.push(...Object.entries(SHOT_FIELDS).map(([key,label]) => [label,row.requestPlan.shot[key]]).filter(([,value]) => value));
+        if (row.identityImages?.length) params.push([row.naiReference?'NAI 精确角色参考':'人物参考图',row.identityImages.join('、')]);
+        if (row.naiReference) params.push(['精确参考强度',row.model===MODELS[1]?row.naiReference.strength5:row.naiReference.strength45]);
+        if (row.naiReference && row.model===MODELS[0]) params.push(['精确参考保真度',row.naiReference.fidelity45]);
+        if (row.requestPlan?.shot) params.push(...Object.entries(SHOT_FIELDS).map(([key,label])=>[label,row.requestPlan.shot[key]]));
+        values.replaceChildren(...params.filter(([,value])=>value!=null && value!=='').flatMap(([label,value])=>{
+            const name=document.createElement('dt'), cell=document.createElement('dd');
+            name.textContent=label; cell.textContent=String(value);
+            return [name,cell];
+        }));
+        if (!row.plan) {
+            prompt.textContent='这张插画由旧版生成，当时没有保存实际生图请求。';
+            return;
         }
-        const cells = params.flatMap(([label, value]) => {
-            const name = document.createElement('dt'), cell = document.createElement('dd');
-            name.textContent = label;
-            cell.textContent = value ?? '—';
-            return [name, cell];
-        });
-        field('metadataValues').replaceChildren(...cells);
-        const prompts = ['正面提示词', row.plan.base, '负面提示词', row.plan.negative || '—'];
-        for (const [i, role] of row.plan.characters.entries()) {
-            prompts.push('人物 ' + (i + 1), role.positive, '人物负面提示词', role.negative || '—');
+        const prompts = ['正面提示词',row.plan.base,'负面提示词',row.plan.negative || '—'];
+        for (const [i,role] of (row.plan.characters ?? []).entries()) {
+            prompts.push('人物 '+(i+1),role.positive,'人物负面提示词',role.negative || '—');
         }
-        field('metadataPrompt').textContent = prompts.join('\n');
+        prompt.textContent=prompts.join('\n');
     }
     async function refresh(reset = false) {
         if (!dialog?.open) return;
+        syncFandom(reset);
         const latestRequest = ++refreshVersion, select = field('floor');
         const chat = context().chat || [], prior = reset ? 'latest' : (select.value || 'latest');
         const options = [new Option('最新 AI 回复','latest')];
@@ -705,7 +892,7 @@ export function installStudio(host, owner, kind, css) {
         field('plan').hidden = manual;
         field('passageActions').hidden = manual;
         let source;
-        paintPreview(null); rows = []; detail = null; renderHistory();
+        paintPreview(null); rows = [];
         try {
             const floor = selectedFloor();
             if (!sameFloor(floor,pickedPassage)) pickedPassage = null;
@@ -726,7 +913,8 @@ export function installStudio(host, owner, kind, css) {
         catch { if (!job && latestRequest === refreshVersion) setStatus('本机图库暂不可用，仍可下载生成的原图。','warning'); }
         if (latestRequest !== refreshVersion || !dialog.open || !isSelectedFloor(source)) return;
         rows = [...(temporaryPictures.get(source.key) || []).filter(row => row.text === source.text), ...saved].slice(0,30);
-        paintPreview(rows[0]); renderHistory();
+        paintPreview(rows[0]);
+        if (detail && field('imageLibrary').open) inspect(detail);
     }
     function go(page) {
         const enteringComic = page === 'comic' && activePage !== 'comic';
@@ -734,16 +922,41 @@ export function installStudio(host, owner, kind, css) {
         for (const element of dialog.querySelectorAll('[data-page]')) element.hidden = element.dataset.page !== page;
         for (const button of dialog.querySelectorAll('[data-tab]')) button.setAttribute('aria-pressed', String(button.dataset.tab === page));
         const scroll = field('scroll'); scroll.scrollTop = 0;
-        if (page === 'gallery') renderHistory();
+        field('artistControls').hidden = !['draw','comic','prompts','styles'].includes(page);
+        field('artistManage').hidden = page==='styles';
         if (page !== 'draw') closePassagePicker();
         if (page === 'identity') void refreshIdentities();
         field('make').hidden = page === 'comic';
         field('retryDrawing').hidden = page === 'comic' || !retrySource || !isSelected(retrySource);
         if (page === 'comic') void comicView.refresh(enteringComic);
-        if (page !== 'gallery') { clearThumbnails(); if (historyUrl) paintPreview(null,true); }
+        if (page !== 'gallery') {
+            if (field('imageLibrary').open) field('imageLibrary').close();
+            comicHistory.close();
+        }
     }
 
     const readBindings = scope => settings().identityBindings?.[scope] ?? {};
+    function fandomEnabled() {
+        return settings().fandomByCard?.[fandomCardKey(context())] === true;
+    }
+    function fandomStatus(message = '') {
+        for (const key of ['fandomStatus','comicFandomStatus']) {
+            field(key).textContent = message;
+            field(key).hidden = !message;
+        }
+    }
+    function syncFandom(reset = false) {
+        for (const key of ['drawFandom','comicFandom']) field(key).checked = fandomEnabled();
+        if (reset || !fandomEnabled()) fandomStatus();
+    }
+    function saveFandom(key) {
+        const card = fandomCardKey(context());
+        if (card) {
+            (settings().fandomByCard ??= {})[card] = checked(key);
+            save();
+        }
+        syncFandom();
+    }
     const imageKey = (scope, id) => JSON.stringify([scope,id]);
     const selectedIdentity = () => identityPeople.find(person => person.id === text('identityPerson'));
     function currentIdentity() {
@@ -899,8 +1112,9 @@ export function installStudio(host, owner, kind, css) {
         return {enabled:checked('naiReferenceEnabled'),...Object.fromEntries(Object.entries(naiRefInputs)
             .map(([key,input]) => [key,text(input) || NAI_REFERENCE_DEFAULTS[key]]))};
     }
-    async function identityImages(plan, connection, scope, signal) {
-        const limit = identityImageLimit(connection,plan.characters.length);
+    async function identityImages(plan, connection, scope, signal, styleReference) {
+        const limit = Math.max(0,identityImageLimit(connection,plan.characters.length) -
+            (styleReference && connection.imageProtocol!=='nai' ? 1 : 0));
         if (!limit) return [];
         const chosen = plan.characters.map((role,index) => ({role,index})).filter(({role}) => role.imageToken).slice(0,limit);
         return Promise.all(chosen.map(async ({role,index}) => {
@@ -1004,6 +1218,7 @@ export function installStudio(host, owner, kind, css) {
     function setDraft(plan, source = null, applyStyle = true, savedStyle) {
         draftAnchor = source;
         draftStyle = savedStyle;
+        draftUserDirected = plan.userDirected === true;
         retrySource = null;
         field('retryDrawing').hidden = true;
         field('positive').value = plan.base;
@@ -1025,10 +1240,11 @@ export function installStudio(host, owner, kind, css) {
                 negative:card.querySelector('[data-role="negative"]').value.trim(),
                 archiveId:role?.archiveId, label:role?.label, id:role?.id, ...shotInputs(card),
                 drawIdentity:role?.drawIdentity, appearanceChanged:role?.appearanceChanged,
+                identityBase:role?.identityBase,fandomSource:role?.fandomSource,
                 imageToken:card.querySelector('[data-role="image"]')?.checked ? role?.identity?.imageToken : undefined};
         }).filter(role => role.positive || role.negative);
         if (characters.some(role => !role.positive)) throw Error('有人物分栏只填了负面词，请补上人物正面词。');
-        const draft = {base:text('positive'),negative:text('negative'),characters};
+        const draft = {base:text('positive'),negative:text('negative'),characters,...(draftUserDirected && {userDirected:true})};
         if (field('shotDetails').hidden) return draft;
         const ids = new Set(characters.map(role => role.id).filter(Boolean));
         let number = 1;
@@ -1042,11 +1258,14 @@ export function installStudio(host, owner, kind, css) {
         const interactions = Array.from(field('shotActions').children).filter(row => !row.hidden).map(shotInputs);
         return {...draft,...normalizeShot({shot,interactions,characters},characters)};
     }
-    const chosenArtStyle = () => checked('applyStyle') ? draftStyle ?? drawingStyle() : null;
+    const chosenArtStyle = () => activeArtistStyle() ??
+        (checked('applyStyle') ? (draftStyle?.artist ? drawingStyle() : draftStyle ?? drawingStyle()) : null);
     async function copyPrompt() {
-        const draft = getDraft(), style = chosenArtStyle();
-        const protocol = currentProtocol(), compiled = compileImagePrompt(protocol,draft,style);
-        const value = protocol === 'nai' ? JSON.stringify(compiled,null,2) : compiled.base;
+        const raw = getDraft(), draft = fandomEnabled() ? raw : withoutFandom(raw), style = chosenArtStyle();
+        const protocol = currentProtocol(), compiled = protocol==='comfy' ?
+            makeImageRequest(readConnections(),draft,style,readDraw()).comfy : compileImagePrompt(protocol,draft,style);
+        const value = protocol==='nai' ? JSON.stringify(compiled,null,2) :
+            protocol==='comfy' ? [compiled.positive,compiled.negative && '负面词\n'+compiled.negative].filter(Boolean).join('\n\n') : compiled.base;
         if (host.navigator.clipboard?.writeText) await host.navigator.clipboard.writeText(value);
         else {
             const box = document.createElement('textarea');
@@ -1058,10 +1277,7 @@ export function installStudio(host, owner, kind, css) {
     }
     function loadHistory() {
         if (!detail?.plan) return;
-        const floor = selectedFloor();
-        pickedPassage = detail.passage ? withPassage(floor,detail.passage) : null;
-        const source = selectedSource();
-        showSource(source);
+        const source = openHistorySource(detail);
         const {model, plan, draw, seed} = detail;
         field('imageProvider').value = detail.imageProvider || 'official';
         if (detail.imageProvider === 'other') {
@@ -1086,28 +1302,39 @@ export function installStudio(host, owner, kind, css) {
         }
         setDraw({...draw, seed, count:1}); saveDraw();
         syncImageFields();
-        const editable = detail.requestPlan?.shot ? {...detail.requestPlan,
+        const editable = detail.requestPlan ? {...detail.requestPlan,
             characters:detail.requestPlan.characters.map(role => ({...role,
                 identity:role.imageToken ? {imageToken:role.imageToken} : null,useReferenceImage:!!role.imageToken}))} : plan;
-        setDraft(editable,source.index === null ? null : source,!!(editable.shot && detail.requestStyle),detail.requestStyle);
+        setDraft(editable,source.index === null ? null : source,!!detail.requestStyle,detail.requestStyle);
         go('prompts');
         setStatus('已载入当时的提示词、参数与种子。');
     }
     async function removeHistory() {
-        const record = detail;
-        if (!record?.id || !(await feedback.confirm('删除这张本机历史图片？', {title:'删除历史插画',accept:'删除',danger:true}))) return;
-        const temporary = temporaryPictures.get(record.source) ?? [];
-        if (temporary.some(row => row.id === record.id)) {
-            temporaryPictures.set(record.source, temporary.filter(row => row.id !== record.id));
-        } else await pictures.drop(record.id);
-        await refresh();
-        setStatus('已删除选中记录。');
+        await manageImageHistory(async record=>{
+            if (!await feedback.confirm('删除这张插画及其出图记录？',{title:'删除插画',accept:'删除',danger:true})) return;
+            const temporary = temporaryPictures.get(record.source) ?? [];
+            if (temporary.some(row=>row.id===record.id)) {
+                temporaryPictures.set(record.source,temporary.filter(row=>row.id!==record.id));
+            } else await pictures.drop(record.id);
+        });
     }
-    async function raster(file) {
+    async function manageImageHistory(update) {
+        if (!detail?.id || historyManaging) return;
+        historyManaging=true;
+        const record=detail;
+        try {
+            await update(record);
+            await loadImageHistory(record.id);
+            await refresh();
+        } catch(error) {
+            if (field('imageLibrary').open) field('historyLabel').textContent=error.message;
+        } finally { historyManaging=false; }
+    }
+    async function raster(file,maxSide=1280) {
         const url = URL.createObjectURL(file);
         try {
             const img = new Image(); img.src = url; await img.decode();
-            const scale = Math.min(1, 1280 / Math.max(img.naturalWidth,img.naturalHeight));
+            const scale = Math.min(1, maxSide / Math.max(img.naturalWidth,img.naturalHeight));
             const canvas = document.createElement('canvas');
             canvas.width = Math.max(1,Math.round(img.naturalWidth * scale));
             canvas.height = Math.max(1,Math.round(img.naturalHeight * scale));
@@ -1122,6 +1349,7 @@ export function installStudio(host, owner, kind, css) {
         if (!value) {
             field('styleRemove').disabled = !activeStyle();
             field('styleUpdate').disabled = !activeStyle();
+            syncArtistEditorButtons();
             field('presetDelete').disabled = builtInPresets.some(preset => preset.id === text('drawPreset'));
             syncIdentityForm();
             describeRecipe();
@@ -1149,6 +1377,9 @@ export function installStudio(host, owner, kind, css) {
     async function analyze(file, signal) {
         const connection = readConnections({vision:true});
         if (!connection.visionModel || !connection.visionKey) throw Error('请在「连接」中填写视觉模型与密钥。');
+        if (file.size>16*1024*1024 || !['image/png','image/jpeg','image/webp'].includes(file.type)) {
+            throw Error('请选择 16 MB 内的 PNG、JPEG 或 WebP 参考图。');
+        }
         stage('读取参考图');
         const data = await raster(file);
         signal.throwIfAborted();
@@ -1156,8 +1387,33 @@ export function installStudio(host, owner, kind, css) {
         const extracted = await extractStyle(connection,connection.visionKey,data,signal);
         signal.throwIfAborted();
         const name = file.name.replace(/\.[^.]+$/, '').slice(0,70) || '参考图画风';
-        addStyle({name,...extracted}, false);
+        const imageId = uniqueId();
+        await pictures.putStyleImage(imageId,file);
+        signal.throwIfAborted();
+        addStyle({name,...extracted,reference:true,imageId}, false);
         notify('已新建画风「' + name + '」。');
+    }
+
+    async function styleImage(style,connection,signal) {
+        if (style?.artist || !style?.imageId || !supportsStyleImage(connection)) return;
+        const nai = connection.imageProtocol==='nai';
+        if (nai && !checked('sendNaiStyle')) return;
+        try {
+            const blob = await pictures.getStyleImage(style.imageId);
+            signal.throwIfAborted();
+            if (!blob) return;
+            if (nai) {
+                const naiData = await prepareNaiPortrait(host,blob,connection.imageModel===MODELS[1]);
+                return {naiData,options:{...NAI_REFERENCE_DEFAULTS}};
+            }
+            const buffer = new Uint8Array(await blob.arrayBuffer());
+            let binary = '';
+            for (let i=0;i<buffer.length;i+=32768) binary+=String.fromCharCode(...buffer.subarray(i,i+32768));
+            return {image:{blob,type:blob.type,data:btoa(binary)}};
+        } catch {
+            signal.throwIfAborted();
+            // The saved description still gives the user a useful text-only result.
+        }
     }
     async function listModels(signal, kind = 'vision') {
         const modelField = kind + 'Model';
@@ -1189,20 +1445,55 @@ export function installStudio(host, owner, kind, css) {
         syncImageFields();
         setStatus('已使用模型：' + model);
     }
-    async function compile(source, connection, signal) {
+    async function compile(source, connection, signal, brief) {
         if (source.index === null) throw Error('请选择 AI 回复作为画面来源。');
         if (!connection.visionModel || !connection.visionKey) throw Error('请在「连接」中填写视觉模型与密钥。');
         stage('读取' + floorLabel(source.index) + '与角色资料');
-        const scope = archiveScope(context());
-        const looks = await optionalLooks(host.__AVS_V4_BRIDGE__,source,readBindings(scope),checked('useArchive'));
+        const looks = await drawingLooks(source,connection,signal,brief);
         signal.throwIfAborted();
         if (!matches(source)) throw Error('原楼层已变更，请重新选择。');
         stage('等待视觉模型编译提示词');
-        const plan = await planScene(connection, connection.visionKey, {
-            ...source, background:source.background, focus:source.focus
-        }, looks, signal);
+        const plan = await planScene({...connection,referenceStyle:!!chosenArtStyle()?.reference},
+            connection.visionKey,source,looks,signal,brief);
         if (!matches(source)) throw Error('原楼层已变更，请重新选择。');
         return plan;
+    }
+    async function drawingLooks(source,connection,signal,brief) {
+        const ctx = context();
+        source.cardCanon = await readDrawingCanon(ctx,owner,source,signal);
+        if (!matches(source)) throw Error('原楼层已变更，请重新选择。');
+        const enabled = fandomEnabled(), adapted = adaptedDrawingCard(source.cardCanon);
+        const bindings = enabled && !adapted ? readBindings(archiveScope(ctx)) : {};
+        const looks = await optionalLooks(host.__AVS_V4_BRIDGE__,source,bindings,checked('useArchive'),undefined,brief);
+        signal.throwIfAborted();
+        if (!enabled || adapted) {
+            fandomStatus(enabled && adapted ? '按角色卡的改编设定出图。' : '');
+            return looks;
+        }
+        const key = JSON.stringify([connection.visionBase,connection.fandomSearchModel || connection.visionModel,
+            source.key,source.selectedText ?? source.visualText,source.cardCanon,brief]);
+        let discovered = fandomCache.get(key);
+        if (!discovered) {
+            stage('联网核对原作角色');
+            try {
+                discovered = await searchFandom(connection,source.cardCanon,source,brief,signal);
+                signal.throwIfAborted();
+                if (fandomCache.size>=24) fandomCache.delete(fandomCache.keys().next().value);
+                fandomCache.set(key,discovered);
+            } catch {
+                signal.throwIfAborted();
+                if (!matches(source)) throw Error('原楼层已变更，请重新选择。');
+                fandomStatus('当前提示词连接未完成联网核验，已按本卡及已绑定资料继续。');
+                return looks;
+            }
+        }
+        if (!matches(source)) throw Error('原楼层已变更，请重新选择。');
+        const people = mergeFandomLooks(looks,discovered,bindings);
+        const found = people.filter(person=>person.identity?.type==='fan');
+        fandomStatus(found.length ? '同人资料 · '+found.map(person=>
+            (person.identity.workLabel || person.identity.work)+'／'+person.identity.name).join('、') :
+            '未核实到原作角色，已按角色卡出图。');
+        return people;
     }
     function sceneSelection() {
         const source = selectedSource();
@@ -1211,6 +1502,35 @@ export function installStudio(host, owner, kind, css) {
             source.focus = text('focus');
         }
         return source;
+    }
+    function beginIllustration() {
+        if (job || field('drawBrief').open) return;
+        const source = sceneSelection();
+        if (source.index === null) return run(illustrate);
+        const form = field('drawBriefForm');
+        form.reset();
+        const retry = briefRetry && sameFloor(source,briefRetry.source) &&
+            source.passage?.start===briefRetry.source.passage?.start && source.passage?.end===briefRetry.source.passage?.end;
+        const values = retry ? briefRetry.values : {focus:source.focus};
+        for (const key of Object.keys(DRAW_BRIEF_FIELDS)) form.elements.namedItem(key).value = values[key] ?? '';
+        briefSource = source;
+        field('drawBriefSource').textContent = floorLabel(source.index) + (source.passage ? ' · 指定正文片段' : '');
+        field('drawBrief').showModal();
+    }
+    function submitIllustrationBrief(event) {
+        event.preventDefault();
+        const source = briefSource, modal = field('drawBrief');
+        if (!modal.open || !source || job) return;
+        const brief = readDrawBrief(Object.fromEntries(new host.FormData(event.currentTarget)));
+        briefSource = undefined;
+        modal.close();
+        if (!matches(source) || !isSelected(source)) {
+            notify('回复已变更，请从当前回复重新打开本轮画面。','warning');
+            return;
+        }
+        briefRetry = {source,values:brief};
+        const selected = {...source,focus:''};
+        void run(signal=>illustrate(signal,{source:selected,brief}));
     }
     async function createDraft(signal) {
         const source = sceneSelection(), connection = readConnections({vision:true});
@@ -1223,6 +1543,11 @@ export function installStudio(host, owner, kind, css) {
         const connection = readConnections();
         const imageProtocol = record.imageProtocol || 'nai';
         const imageProvider = record.imageProvider || 'official';
+        if (imageProtocol==='comfy') {
+            endpoint(connection.comfyBase,IMAGE_PATHS.comfy);
+            return {...connection,imageProtocol,imageProvider,imageKey:connection.comfyKey,imageBase:connection.comfyBase,
+                imageModel:record.model,comfyWorkflow:record.comfyWorkflow,comfyPromptMode:record.comfyPromptMode};
+        }
         const kind = nativeProtocols.includes(imageProtocol) ? imageProtocol : imageProvider === 'other' ? 'other' : 'nai';
         const imageBase = connection[kind + 'Base'];
         endpoint(imageBase,IMAGE_PATHS[imageProtocol]);
@@ -1234,6 +1559,7 @@ export function installStudio(host, owner, kind, css) {
             ...(imageProtocol === 'grok' ? {grokQuality:record.nativeOptions?.quality ?? 'auto'} : {})};
     }
     function validateImageConnection(connection) {
+        if (connection.imageProtocol==='comfy') return validateComfyWorkflow(connection.comfyWorkflow);
         if (connection.imageProvider === 'official' && !connection.imageKey) throw Error('请在「连接」中填写 NovelAI Token。');
         const provider = NATIVE_IMAGE_PROVIDERS[connection.imageProtocol];
         if (provider && !connection.imageKey) throw Error('请在「连接」中填写 ' + provider.label + ' 的 API Key。');
@@ -1244,31 +1570,87 @@ export function installStudio(host, owner, kind, css) {
         if (!connection.visionModel || !connection.visionKey) throw Error('请在「连接」中填写视觉模型与密钥。');
         const input = source.passage ? source : withPassage(source,{start:0,end:source.visualText.length,text:source.visualText});
         stage('读取第 '+source.index+' 楼的故事与角色资料');
-        const scope = archiveScope(context());
-        const looks = await optionalLooks(host.__AVS_V4_BRIDGE__,input,readBindings(scope),checked('useArchive'));
+        const looks = await drawingLooks(input,connection,signal);
         signal.throwIfAborted();
         if (!matches(source)) throw Error('原楼层已变更。');
         stage('规划 '+spec.count+' 格漫画');
-        const plan = await planComic(connection,connection.visionKey,input,looks,spec,signal);
+        const style = activeArtistStyle() ?? drawingStyle();
+        const plan = await planComic({...connection,referenceStyle:!!style?.reference},connection.visionKey,input,looks,spec,signal);
         if (!matches(source)) throw Error('原楼层已变更。');
         return plan;
     }
     function comicGenerationOptions() {
         const connection = readConnections({image:true});
         validateImageConnection(connection);
-        return {connection,draw:readDraw(),style:drawingStyle(),scope:archiveScope(context())};
+        return {connection,draw:readDraw(),style:activeArtistStyle() ?? drawingStyle(),scope:archiveScope(context()),
+            fandom:fandomEnabled(),source:sceneSelection()};
+    }
+    async function scanComicPageArt(blobs,signal) {
+        const connection = readConnections();
+        if (!connection.visionModel || !connection.visionKey) throw Error('请在「连接」中填写支持读图的视觉模型与密钥。');
+        const images = [];
+        for (const blob of blobs) {
+            signal.throwIfAborted();
+            images.push(await raster(blob,768));
+        }
+        signal.throwIfAborted();
+        return scanComicArt(connection,images,signal);
+    }
+    async function generationDetails(blob,request,connection,draw,plan,style,references) {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        try { img.src=url; await img.decode(); }
+        finally { URL.revokeObjectURL(url); }
+        const {body,model} = request;
+        const protocol = connection.imageProtocol;
+        const native = NATIVE_IMAGE_PROVIDERS[protocol];
+        const nativeOptions = native ? {
+            aspect:body.aspect_ratio ?? body.response_format?.aspect_ratio,
+            resolution:body.resolution?.toUpperCase() ?? body.response_format?.image_size,
+            quality:body.quality
+        } : undefined;
+        const form = body instanceof FormData;
+        const result = {date:Date.now(),model,naiModel:connection.naiModel,styleName:style?.name,
+            ...(style?.artist && {artistString:style.artist}),
+            ...(style?.reference && {styleReferenceMode:request.styleImage ? '原图与画风描述' : '画风描述'}),
+            fandomSources:plan.characters.filter(role=>role.fandomSource).map(role=>({name:role.label,url:role.fandomSource})),
+            imageProvider:connection.imageProvider,imageProtocol:protocol,
+            otherSize:protocol==='openai' ? (form ? body.get('size') : body.size) : undefined,
+            otherReply:protocol==='openai' && (form ? body.get('response_format') : body.response_format)==='b64_json' ? 'b64_json' : undefined,
+            draw,nativeOptions,naiReference:protocol==='nai' && references.length ? connection.naiReference : undefined,
+            identityImages:references.map(ref=>ref.name),resultSize:{width:img.naturalWidth,height:img.naturalHeight},
+            seed:request.comfy?.seed ?? body.parameters?.seed,
+            plan:protocol==='nai' ? {base:body.input,negative:body.parameters.negative_prompt,
+                characters:body.parameters.characterPrompts.map(role=>({positive:role.prompt,negative:role.uc}))} :
+                {base:request.prompt,negative:'',characters:[]}};
+        if (protocol==='nai') {
+            const params=body.parameters;
+            result.draw={...draw,width:params.width,height:params.height,steps:params.steps,scale:params.scale,
+                sampler:params.sampler,rescale:params.cfg_rescale,quality:params.qualityToggle};
+        }
+        if (request.comfy) {
+            const {workflow,mode,positive,negative}=request.comfy;
+            Object.assign(result,{comfyWorkflow:workflow,comfyPromptMode:mode,plan:{base:positive,negative,characters:[]}});
+        }
+        if (plan.shot) result.requestPlan={shot:plan.shot};
+        return result;
     }
     async function drawComicPanel(panel,cell,index,options,signal) {
         const {connection,draw} = comicPanelOptions(options.connection,options.draw,cell,index);
-        const plan = {...panel.scene,base:panel.scene.base+', single text-free comic panel',
-            negative:[panel.scene.negative,'text, lettering, speech bubbles, panel borders'].filter(Boolean).join(', ')};
-        const references = await identityImages(plan,connection,options.scope,signal);
+        const space = panel.letters.some(letter=>letter.text.trim()) ? ', natural areas of uncluttered background where composition allows' : '';
+        if (options.fandom && !options.canon) options.canon = await readDrawingCanon(context(),owner,options.source,signal);
+        const scene = options.fandom && !adaptedDrawingCard(options.canon) ? panel.scene : withoutFandom(panel.scene);
+        const plan = {...scene,base:scene.base+', single text-free comic panel, artwork to the edges'+space,
+            negative:[scene.negative,'text, lettering, speech bubbles, panel borders, caption bands, letterbox bars'].filter(Boolean).join(', ')};
+        const reference = await styleImage(options.style,connection,signal);
+        const references = await identityImages(plan,connection,options.scope,signal,reference);
         signal.throwIfAborted();
-        const request = makeImageRequest(connection,plan,options.style,draw,references);
-        return generate(connection,connection.imageKey,request,signal,()=>stage('读取第 '+(index+1)+' 格回图'));
+        const request = makeImageRequest(connection,plan,options.style,draw,references,reference);
+        const blob = await generate(connection,connection.imageKey,request,signal,()=>stage('读取第 '+(index+1)+' 格回图'));
+        const generation = await generationDetails(blob,request,connection,draw,plan,options.style,references);
+        return {blob,generation};
     }
-    async function illustrate(signal, edited = false, previous = null, recipeComparison = false) {
-        let source = sceneSelection();
+    async function illustrate(signal, {edited = false, previous = null, recipeComparison = false, source = sceneSelection(), brief} = {}) {
         if (previous) {
             if (previous.source !== source.key || previous.text !== source.text) throw Error('原回复已切换，请从原楼层的历史重画。');
             if (previous.identityImages?.length && !previous.requestPlan) {
@@ -1282,48 +1664,42 @@ export function installStudio(host, owner, kind, css) {
         let draw = previous && !recipeComparison ? {...previous.draw,seed:null,count:1} : readDraw();
         if (recipeComparison) draw = {...draw,seed:previous.seed ?? null,count:1};
         validateImageConnection(connection);
-        const provider = NATIVE_IMAGE_PROVIDERS[connection.imageProtocol];
         if (edited && draftAnchor && !isSelected(draftAnchor)) {
             throw Error('草稿来自另一条回复。请选择原楼层，或从当前楼层重新提取草稿。');
         }
-        if (!useDraft) setDraft(await compile(source,connection,signal),source,checked('applyStyle'));
-        const style = recipeComparison ? drawingStyle() : previous ? previous.requestStyle : chosenArtStyle();
-        const plan = previous ? previous.requestPlan ?? previous.plan : getDraft();
+        if (!useDraft) {
+            setDraft(await compile(source,connection,signal,brief),source,checked('applyStyle'));
+            if (brief) briefRetry = undefined;
+        }
+        const jobArtist=connection.artistString && {name:connection.artistString.name,artist:connection.artistString};
+        const style = recipeComparison ? jobArtist ?? drawingStyle() : previous ? previous.requestStyle : jobArtist ?? chosenArtStyle();
+        const initial = previous ? previous.requestPlan ?? previous.plan : getDraft();
+        if (useDraft && source.index!==null && fandomEnabled() && !source.cardCanon) {
+            source.cardCanon = await readDrawingCanon(context(),owner,source,signal);
+            if (!matches(source)) throw Error('原楼层已变更，请重新选择。');
+        }
+        const allowFandom = fandomEnabled() && !adaptedDrawingCard(source.cardCanon);
+        const plan = allowFandom ? initial : withoutFandom(initial);
 
         if (!previous) saveDraw();
         if (isSelectedFloor(source) && activePage !== 'draw') go('draw');
         let completed = 0, storedCount = 0;
         try {
-            const references = await identityImages(plan,connection,archiveScope(context()),signal);
+            const reference = await styleImage(style,connection,signal);
+            const references = await identityImages(plan,connection,archiveScope(context()),signal,reference);
             for (let i=0; i<draw.count; i++) {
                 signal.throwIfAborted();
                 if (!matches(source)) throw Error('原楼层已变更，剩余图片已停止。');
                 const seed = draw.seed === null ? '' : (draw.seed + i) % 4294967296;
-                const request = makeImageRequest(connection,plan,style,{...draw,seed},references);
-                const {body,model} = request;
+                const request = makeImageRequest(connection,plan,style,{...draw,seed},references,reference);
+                const {model} = request;
                 stage('等待 ' + modelLabel(model) + ' 返回第 ' + (i+1) + '/' + draw.count + ' 张', i, draw.count);
                 const blob = await generate(connection,connection.imageKey,request,signal, () => stage('读取第 ' + (i+1) + ' 张回图',i,draw.count));
-                const url = URL.createObjectURL(blob);
-                const img = new Image();
-                try { img.src=url; await img.decode(); }
-                finally { URL.revokeObjectURL(url); }
-                const native = connection.imageProtocol === 'nai';
-                const nativeOptions = provider ? {
-                    aspect:connection[connection.imageProtocol + 'Aspect'], resolution:connection[connection.imageProtocol + 'Resolution'],
-                    ...(body.quality ? {quality:body.quality} : {})
-                } : undefined;
+                const details = await generationDetails(blob,request,connection,draw,plan,style,references);
                 const pictureId = uniqueId();
-                const row = {id:pictureId, seriesId:previous?.seriesId || previous?.id || pictureId,
-                    source:source.key, text:source.text, index:source.index, passage:source.passage, blob,recipeComparison,
-                    requestPlan:plan, requestStyle:style, date:Date.now(), model, naiModel:connection.naiModel, styleName:style?.name,
-                    imageProvider:connection.imageProvider, imageProtocol:connection.imageProtocol, otherSize:connection.otherSize,
-                    otherReply:body.response_format === 'b64_json' && connection.imageProtocol === 'openai' ? 'b64_json' : undefined,
-                    draw, nativeOptions, naiReference:native && references.length ? connection.naiReference : undefined,
-                    identityImages:references.map(ref => ref.name), resultSize:{width:img.naturalWidth,height:img.naturalHeight},
-                    seed:body.parameters?.seed,
-                    plan:native ? {base:body.input, negative:body.parameters.negative_prompt,
-                        characters:body.parameters.characterPrompts.map(role => ({positive:role.prompt,negative:role.uc}))} :
-                        {base:request.prompt,negative:'',characters:[]}};
+                const row = {...details,id:pictureId,seriesId:previous?.seriesId || previous?.id || pictureId,
+                    source:source.key,text:source.text,index:source.index,passage:source.passage,blob,recipeComparison,
+                    requestPlan:plan,requestStyle:style};
                 try { await pictures.add(row); storedCount++; }
                 catch { temporaryPictures.set(source.key, [row,...(temporaryPictures.get(source.key)||[])]); }
                 completed++;
@@ -1331,7 +1707,7 @@ export function installStudio(host, owner, kind, css) {
                 if (isSelectedFloor(source)) {
                     ++refreshVersion;
                     rows = [row, ...rows.filter(item => item.source === row.source || !item.source)].slice(0,30);
-                    paintPreview(row); renderHistory();
+                    paintPreview(row);
                     if (activePage === 'draw' && dialog.open && completed === 1) {
                         field('result').scrollIntoView({block:'nearest'});
                     }
@@ -1372,10 +1748,13 @@ export function installStudio(host, owner, kind, css) {
             const input = document.createElement('input');
             input.dataset.field = 'style-' + key;
             input.dataset.lock = '';
-            input.maxLength = 180;
+            input.maxLength = 340;
             label.append(input); field('styleFields').append(label);
         }
         const stored = settings();
+        field('sendNaiStyle').checked = stored.sendNaiStyle===true;
+        field('sendNaiStyle').onchange = ()=>{settings().sendNaiStyle=checked('sendNaiStyle');save();};
+        for (const key of ['drawFandom','comicFandom']) field(key).onchange = ()=>saveFandom(key);
         migrateImageConnection(stored);
         for (const [key,value] of Object.entries(defaults)) field(key).value = stored[key] ?? value;
         field('naiModel').value = knownNaiModel(text('naiModel')) ?? MODELS[0];
@@ -1389,6 +1768,7 @@ export function installStudio(host, owner, kind, css) {
         field('contextCount').value = stored.preferences?.contextCount ?? 0;
         field('useArchive').checked = stored.preferences?.useArchive ?? true;
         field('toasts').checked = stored.preferences?.toasts ?? true;
+        field('comicAutoScan').checked = stored.comicAutoScan ?? true;
         field('visionPresetName').value = stored.visionPresetName || '';
         field('useVisionPreset').checked = !!stored.useVisionPreset;
         field('visionPresetRow').hidden = !checked('useVisionPreset');
@@ -1400,6 +1780,8 @@ export function installStudio(host, owner, kind, css) {
             save();
         };
         syncImageFields();
+        showComfyWorkflow(stored.comfyWorkflow);
+        showArtistEditor(currentArtist()?.id);
         populateDrawPresets();
         populateStyles();
         setDraft({base:'',negative:'',characters:[]});
@@ -1426,6 +1808,21 @@ export function installStudio(host, owner, kind, css) {
         for (const name of ['imageProvider','otherProtocol','otherSize','grokModel','grokAspect','grokResolution',
             'geminiModel','geminiAspect','geminiResolution']) field(name).onchange = syncImageFields;
         field('otherModel').oninput = syncImageFields;
+        field('comfyImport').onchange = event=>{
+            const file=event.target.files[0]; event.target.value='';
+            if (file) void importComfyFile(file).catch(error=>notify(error.message,'error'));
+        };
+        action('comfyTest',()=>run(async signal=>{
+            stage('连接 ComfyUI');
+            const version=await testComfyConnection(text('comfyBase'),text('comfyKey'),signal);
+            setStatus('已连接 ComfyUI'+(version?' '+version:'')+'。','success');
+        }));
+        for (const [key,name] of Object.entries(comfyFields)) field(name).onchange=()=>{
+            const workflow=settings().comfyWorkflow;
+            if (!workflow) return;
+            settings().comfyWorkflow={...workflow,[key]:text(name)};
+            save();
+        };
         for (const name of ['floor','mode']) field(name).onchange = () => {
             pickedPassage = null;
             closePassagePicker();
@@ -1440,6 +1837,22 @@ export function installStudio(host, owner, kind, css) {
             clearRecipeStyle();
             settings().selectedStyle = text('styles'); save(); populateStyles();
         };
+        field('artistChoice').onchange = () => setArtistChoice(text('artistChoice'));
+        field('artistEdit').onchange = () => showArtistEditor(text('artistEdit'));
+        field('artistImport').onchange = async event => {
+            const file = event.target.files[0]; event.target.value = '';
+            if (!file) return;
+            try {
+                if (file.size>65536) throw Error('请选择 64 KiB 以内的画师串文件。');
+                const draft = decodeArtistFile(file.name,await file.text());
+                if (!dialog.open || disposed) return;
+                showArtistEditor('',draft);
+                setStatus('已读入新串。查看后点「保存新串并启用」。');
+            } catch (error) { notify(error.message,'error'); }
+        };
+        action('artistSave', () => saveArtist(false));
+        action('artistUpdate', () => saveArtist(true));
+        action('artistDelete', deleteArtist);
         field('identityPerson').onchange = () => showIdentity().catch(error => notify(error.message,'error'));
         field('identityType').onchange = syncIdentityForm;
         field('identityUpload').onchange = event => {
@@ -1462,6 +1875,42 @@ export function installStudio(host, owner, kind, css) {
         action('presetSave', storeDrawPreset);
         action('presetDelete', deleteDrawPreset);
         comicView.bind();
+        comicHistory.bind();
+        chatArt.bind();
+        action('openImageLibrary', () => {
+            historyOffset=0;
+            field('imageLibrary').showModal();
+            return loadImageHistory();
+        });
+        action('closeImageLibrary', () => field('imageLibrary').close());
+        action('imageHistoryPrev', () => { if (!historyManaging) { historyOffset=Math.max(0,historyOffset-24); return loadImageHistory(); } });
+        action('imageHistoryNext', () => { if (!historyManaging) { historyOffset+=24; return loadImageHistory(); } });
+        field('imageLibrary').addEventListener('close',()=>{
+            historyVersion++;
+            clearThumbnails();
+            historyRows=[];
+            detail=null;
+            field('history').replaceChildren();
+            paintPreview(null,true);
+            refreshComparison();
+        });
+        action('imageHistoryBack', () => field('history').scrollIntoView({block:'start'}));
+        for (const position of ['Left','Right']) field('compare'+position).onchange = () => renderComparison(position);
+        field('imageRename').onsubmit = event => {
+            event.preventDefault();
+            const name = text('imageName');
+            if (!name) return;
+            void manageImageHistory(async row=>{
+                const temporary=temporaryPictures.get(row.source) ?? [];
+                if (temporary.some(item=>item.id===row.id)) {
+                    temporaryPictures.set(row.source,temporary.map(item=>item.id===row.id?{...item,title:name}:item));
+                } else await pictures.renameImage(row.id,name);
+            });
+        };
+        field('comicAutoScan').onchange = () => {
+            settings().comicAutoScan = checked('comicAutoScan');
+            save();
+        };
         field('recipeList').onchange = describeRecipe;
         action('recipeSave',createExpertRecipe);
         action('recipeApply',applyExpertRecipe);
@@ -1486,16 +1935,26 @@ export function installStudio(host, owner, kind, css) {
         action('addRole', () => addRole());
         action('copyPrompt', copyPrompt);
         action('plan', () => run(createDraft));
-        action('make', () => run(illustrate));
+        action('make', beginIllustration);
+        action('drawBriefBack', () => field('drawBrief').close());
+        field('drawBriefForm').onsubmit = submitIllustrationBrief;
+        field('drawBrief').addEventListener('close',()=>{
+            if (!field('drawBrief').open) briefSource = undefined;
+        });
         action('pickPassage', openPassagePicker);
         action('clearPassage', () => { pickedPassage = null; closePassagePicker(); showSource(selectedFloor()); });
-        action('redrawPreview', () => run(signal => illustrate(signal,false,previewRow)));
-        action('redrawHistory', () => run(signal => illustrate(signal,false,detail)));
-        action('recipeCompare', () => run(signal=>illustrate(signal,false,detail,true)));
+        action('redrawPreview', () => run(signal => illustrate(signal,{previous:previewRow})));
+        const redrawFromLibrary = comparison => {
+            const row=detail;
+            openHistorySource(row);
+            return run(signal=>illustrate(signal,{previous:row,recipeComparison:comparison}));
+        };
+        action('redrawHistory', () => redrawFromLibrary(false));
+        action('recipeCompare', () => redrawFromLibrary(true));
         action('olderPreview', () => changePreviewVersion(1));
         action('newerPreview', () => changePreviewVersion(-1));
-        action('drawDraft', () => run(signal => illustrate(signal,true)));
-        action('retryDrawing', () => run(signal => illustrate(signal,true)));
+        action('drawDraft', () => run(signal => illustrate(signal,{edited:true})));
+        action('retryDrawing', () => run(signal => illustrate(signal,{edited:true})));
         action('styleUpdate', () => saveStyle(true));
         action('styleNew', () => saveStyle(false));
         action('styleRemove', async () => {
@@ -1505,10 +1964,23 @@ export function installStudio(host, owner, kind, css) {
             data.selectedStyle = data.styles.at(0)?.id || ''; save(); populateStyles(); setStatus('已删除画风。');
         });
         action('reuse', loadHistory);
+        action('insertHistoryArt',()=>{
+            const row=detail;
+            if (row?.blob) chatArt.open({label:row.title || '历史插画',asset:'image:'+row.id,
+                floor:originalHistorySource(row)?.index,load:()=>row.blob});
+        });
         action('removeImage', removeHistory);
         action('zoom', () => { if (previewUrl) host.open(previewUrl,'_blank','noopener'); });
         action('historyZoom', () => { if (historyUrl) host.open(historyUrl,'_blank','noopener'); });
-        dialog.addEventListener('close', () => { ++refreshVersion; closePassagePicker(); clearThumbnails(); paintPreview(null); paintPreview(null,true); });
+        dialog.addEventListener('close', () => {
+            ++refreshVersion;
+            closePassagePicker();
+            chatArt.close();
+            if (field('drawBrief').open) field('drawBrief').close();
+            if (field('imageLibrary').open) field('imageLibrary').close();
+            comicHistory.close();
+            paintPreview(null);
+        });
         const events = context();
         for (const name of ['CHAT_CHANGED','CHARACTER_MESSAGE_RENDERED','MESSAGE_SWIPED','MESSAGE_EDITED','MESSAGE_DELETED']) {
             const event = events.eventTypes?.[name];
@@ -1578,6 +2050,8 @@ export function installStudio(host, owner, kind, css) {
             if (previewUrl) URL.revokeObjectURL(previewUrl);
             if (historyUrl) URL.revokeObjectURL(historyUrl);
             clearThumbnails();
+            if (dialog) comicHistory.close();
+            chatArt.dispose();
             dialog?.remove(); entry?.remove(); localStyle?.remove(); pictures.close();
             if (host[slot] === api) delete host[slot];
             if (host[legacy] === api) {
@@ -1588,6 +2062,7 @@ export function installStudio(host, owner, kind, css) {
     };
     host[slot] = api;
     host[legacy] = api;
+    try { chatArt.attach(); } catch { /* The gallery can still be used before the host formatter is available. */ }
     mount();
     if (!entry) {
         observer = new MutationObserver(() => { mount(); if (entry) observer.disconnect(); });

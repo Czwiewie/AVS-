@@ -7,7 +7,7 @@ const JINHSI = {
     portrait:'https://mc.kurogames.com/static4.0/assets/jinxi-422f1400.png'
 };
 
-const aliasKey = value => String(value ?? '').normalize('NFKC').trim().toLowerCase();
+export const aliasKey = value => String(value ?? '').normalize('NFKC').trim().toLowerCase();
 
 export function suggestedIdentity(name) {
     return JINHSI.aliases.some(alias => aliasKey(name) === aliasKey(alias)) ? JINHSI : null;
@@ -54,26 +54,40 @@ export function matchingCharacters(people, sentence, speaker = '') {
     return [...ids];
 }
 
-export function prepareIdentityRoles(plan, looks, source, natural) {
+export function briefCastHints(brief) {
+    return [brief?.characters,brief?.women,brief?.men].filter(Boolean);
+}
+
+export function prepareIdentityRoles(plan, looks, source, natural, brief) {
     const visible = source.selectedText ?? source.visualText ?? source.text;
+    const explicitCast = briefCastHints(brief);
     const people = looks.filter(person => person.identity?.type === 'fan');
     const verified = new Set();
     for (const role of plan.characters) {
+        if (role.identityOverride === 'replace') continue;
         const person = people.find(candidate => candidate.id === role.archiveId);
         const quote = role.evidence;
-        if (!person || verified.has(person.id) || !quote || !visible.includes(quote)) continue;
-        const matches = matchingCharacters(looks,quote,source.speaker);
+        if (!person || verified.has(person.id) || !quote) continue;
+        const fromReply = visible.includes(quote);
+        if (!fromReply && !explicitCast.some(text=>text.includes(quote))) continue;
+        const matches = matchingCharacters(looks,quote,fromReply ? source.speaker : '');
         if (matches.length !== 1 || matches[0] !== person.id) continue;
         verified.add(person.id);
         role.identity = person.identity;
         role.label = person.name;
-        const localChange = role.appearanceChange && visible.includes(role.appearanceChange);
+        role.fandomSource = person.identity.source;
+        const localChange = role.identityOverride === 'appearance' || (role.appearanceChange && visible.includes(role.appearanceChange));
         role.useReferenceImage = !localChange;
         if (plan.shot) {
             const {name,romanName,work,features,tags} = person.identity;
             role.drawIdentity = {name,romanName,work,features,tags};
             role.appearanceChanged = !!localChange;
-        } else role.positive = identityCaption(person.identity,role.positive,natural,localChange);
+        } else {
+            const original = role.positive;
+            const prefixed = identityCaption(person.identity,original,natural,localChange);
+            role.identityBase = {original,prefixed};
+            role.positive = prefixed;
+        }
     }
     return plan;
 }

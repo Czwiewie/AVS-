@@ -1,7 +1,9 @@
 import {comicSpec, comicSourceKey, drawComicPage, comicLettering, COMIC_MAX_TEXTS, COMIC_TEXT_TYPES, COMIC_TEXT_ANCHORS} from './comics.js';
 
+const needsComicScan = panel => panel.imageId && panel.letters.some(letter=>letter.anchor!=='margin' && letter.text.trim());
+
 export function createComicView({host,field,library,isActive,busy,sceneSelection,matches,requestPlan,renderImage,
-    generationOptions,run,stage,status,confirm,uniqueId,download}) {
+    generationOptions,scanArt,autoScan,run,stage,status,confirm,uniqueId,download}) {
     const {document,Option} = host;
     let session, readVersion = 0, paintVersion = 0;
     const selected = target => target?.record?.panels.find(panel => panel.id === target.panel);
@@ -25,6 +27,7 @@ export function createComicView({host,field,library,isActive,busy,sceneSelection
             comicSingle:false, comicUndo:!current.previousImageId,
             comicEarlier:index <= start,comicLater:index >= end-1,
             comicAddLetter:current.letters.length >= COMIC_MAX_TEXTS,
+            comicScan:!record.panels.slice(start,end).some(needsComicScan),
             comicExport:record.panels.slice(start,end).some(panel=>!panel.imageId)
         })) field(name).disabled = locked || inactive;
     }
@@ -53,7 +56,7 @@ export function createComicView({host,field,library,isActive,busy,sceneSelection
             row.className = 'studio-card studio-grid';
             label.textContent = '文字 ' + (index+1);
             row.append(label);
-            for (const [key,choices,name] of [['type',COMIC_TEXT_TYPES,'类型'],['anchor',COMIC_TEXT_ANCHORS,'位置']]) {
+            for (const [key,choices,name] of [['type',COMIC_TEXT_TYPES,'类型'],['anchor',COMIC_TEXT_ANCHORS,'落字偏好']]) {
                 const wrapper = document.createElement('label'), control = document.createElement('select');
                 wrapper.textContent = name;
                 control.replaceChildren(...Object.entries(choices).map(([id,title])=>new Option(title,id)));
@@ -191,14 +194,14 @@ export function createComicView({host,field,library,isActive,busy,sceneSelection
         await target.write;
         const spec = comicSpec(field('comicLayout').value,field('comicPages').value);
         if (target.record?.panels.some(panel=>panel.imageId) &&
-            !await confirm('重新规划会用新分镜替换这份漫画草稿及画格。已经下载的页面可以继续使用。',{title:'重新规划漫画',accept:'重新规划'})) return;
+            !await confirm('将创建一份新分镜。已经生成的作品会保存在漫画库。',{title:'重新规划漫画',accept:'重新规划'})) return;
         const source = sceneSelection();
         if (comicSourceKey(source) !== target.key) throw Error('正文已变更，请重新选择。');
         const record = await requestPlan(source,spec,signal);
         signal.throwIfAborted();
         target.page = 0;
         target.panel = record.panels[0].id;
-        await save(target,()=>record);
+        await save(target,()=>({...record,historyId:uniqueId(),sourceIndex:source.index}));
         if (!target.unsaved) status('分镜已就绪，确认后开始出图。','success');
     }
 
@@ -211,19 +214,52 @@ export function createComicView({host,field,library,isActive,busy,sceneSelection
             record.panels.flatMap((panel,index)=>panel.imageId ? [] : [index]);
         if (!indices.length || indices[0]<0) return;
         const options = generationOptions();
+        const lettersAutomatically = autoScan();
         for (const [position,index] of indices.entries()) {
             signal.throwIfAborted();
             if (!matches(target.source)) throw Error('原楼层已变更，其余画格已停止。');
             const panel = record.panels[index];
             stage('生成第 '+(index+1)+' 格',position,indices.length);
-            const blob = await renderImage(panel,spec.cells[index%spec.cells.length],index,options,signal);
+            const {blob,generation} = await renderImage(panel,spec.cells[index%spec.cells.length],index,options,signal);
             if (!matches(target.source)) throw Error('原楼层已变更，回图未写入其他楼层。');
             const id = uniqueId();
             await save(target,current=>({...current,panels:current.panels.map(cell=>cell.id===panel.id ?
-                {...cell,imageId:id,previousImageId:cell.imageId} : cell)}),[[id,blob]],false);
+                {...cell,imageId:id,previousImageId:cell.imageId,letterAreas:undefined,previousLetterAreas:cell.letterAreas,
+                    generation,previousGeneration:cell.generation} : cell)}),[[id,blob]],false);
             signal.throwIfAborted();
         }
-        status('已完成 '+indices.length+' 格。'+(target.unsaved ? '本次修改暂存在当前工坊，可下载已完成页面。' : ''),'success');
+        const pages = new Set(indices.map(index=>Math.floor(index/spec.cells.length)));
+        const scanErrors = [];
+        if (lettersAutomatically) {
+            for (const page of pages) {
+                try {
+                    await scanPage(target,page,signal);
+                } catch(error) {
+                    signal.throwIfAborted();
+                    scanErrors.push('第 '+(page+1)+' 页 · '+error.message);
+                    break;
+                }
+            }
+        }
+        status('已完成 '+indices.length+' 格。'+(target.unsaved ? '本次修改暂存在当前工坊，可下载已完成页面。' : '')+
+            (scanErrors.length ? ' 自动落字暂不可用，未识别的画格暂用格外留白。'+scanErrors.join(' · ') : ''),
+            scanErrors.length?'warning':'success');
+    }
+
+    async function scanPage(target,page,signal,force=false) {
+        await target.write;
+        const cellCount = specOf(target.record).cells.length;
+        const panels = target.record.panels.slice(page*cellCount,(page+1)*cellCount)
+            .filter(panel=>needsComicScan(panel) && (force || panel.letterAreas===undefined));
+        if (!panels.length) return;
+        stage('识别第 '+(page+1)+' 页的脸部、道具和落字区');
+        const blobs = await Promise.all(panels.map(panel=>readImage(target,panel.imageId)));
+        if (blobs.some(blob=>!blob)) throw Error('无法读取部分画格。');
+        const regions = await scanArt(blobs,signal);
+        signal.throwIfAborted();
+        const byImage = new Map(panels.map((panel,i)=>[panel.imageId,regions[i] ?? null]));
+        await save(target,record=>({...record,panels:record.panels.map(panel=>byImage.has(panel.imageId) ?
+            {...panel,letterAreas:byImage.get(panel.imageId)} : panel)}),[],false);
     }
 
     async function exportPage(signal) {
@@ -256,6 +292,10 @@ export function createComicView({host,field,library,isActive,busy,sceneSelection
         field('comicGenerate').onclick = () => run(signal=>drawPanels(signal,false));
         field('comicSingle').onclick = () => run(signal=>drawPanels(signal,true));
         field('comicExport').onclick = () => run(exportPage);
+        field('comicScan').onclick = () => run(async signal=>{
+            await scanPage(session,session.page,signal,true);
+            status('本页落字已更新。拥挤画格的文字放在格外留白。','success');
+        });
         field('comicPage').onchange = () => {
             const target = session;
             target.page = Number(field('comicPage').value);
@@ -276,15 +316,17 @@ export function createComicView({host,field,library,isActive,busy,sceneSelection
         field('comicAddLetter').onclick = () => {
             const target = session, panel = selected(target);
             void editPanel(target,panel.id,entry=>entry.letters.length >= COMIC_MAX_TEXTS ? entry :
-                {...entry,letters:[...entry.letters,{type:'dialogue',anchor:'tl',text:''}]},true);
+                {...entry,letters:[...entry.letters,{type:'dialogue',anchor:'auto',text:''}]},true);
         };
         field('comicUndo').onclick = () => {
             const target = session, panel = selected(target);
             if (panel.previousImageId) void editPanel(target,panel.id,entry=>({...entry,
-                imageId:entry.previousImageId,previousImageId:entry.imageId}),false);
+                imageId:entry.previousImageId,previousImageId:entry.imageId,
+                letterAreas:entry.previousLetterAreas,previousLetterAreas:entry.letterAreas,
+                generation:entry.previousGeneration,previousGeneration:entry.generation}),false);
         };
         field('comicEarlier').onclick = () => reorder(-1);
         field('comicLater').onclick = () => reorder(1);
     }
-    return {bind,refresh,availability};
+    return {bind,refresh,availability,invalidate() { session=null; readVersion++; paintVersion++; }};
 }

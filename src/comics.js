@@ -1,3 +1,4 @@
+import {placeComicLetters, comicMarginLetters, paintComicLetters} from './comic-lettering.js';
 import {normalizeScenePlan} from './planning.js';
 import {prepareIdentityRoles} from './identity.js';
 import {nativeImageOptions, NATIVE_IMAGE_PROVIDERS} from './image-providers.js';
@@ -11,10 +12,13 @@ export const COMIC_LAYOUTS = {
     six:{name:'六格 · 双列',cells:comicGrid(3,2)}
 };
 export const COMIC_TEXT_TYPES = {dialogue:'对白',thought:'心声',caption:'旁白',sfx:'拟声'};
-export const COMIC_TEXT_ANCHORS = {tl:'左上',tr:'右上',bl:'左下',br:'右下'};
+export const COMIC_TEXT_ANCHORS = {auto:'自动避让',tl:'优先左上',tr:'优先右上',bl:'优先左下',br:'优先右下',margin:'画格外'};
 export const COMIC_MAX_TEXTS = 4;
 const COMIC_PAGE_WIDTH = 1200;
 const COMIC_PAGE_HEIGHT = 1800;
+const COMIC_INSET = 22;
+const COMIC_GAP = 15;
+const COMIC_ART_EDGE = '#f5f3ef';
 const comicString = (value,max) => typeof value === 'string' ? Array.from(value.trim()).slice(0,max).join('') : '';
 
 export function comicSpec(layout,pages) {
@@ -46,7 +50,7 @@ export function normalizeComicPlan(raw,spec,source,looks,limit,natural) {
     const visible = source.selectedText ?? source.visualText;
     let lastOffset = 0;
     const panels = raw.panels.map((entry,index) => {
-        const scene = normalizeScenePlan(entry?.scene,visible,limit);
+        const scene = normalizeScenePlan(entry?.scene,visible,limit,!!source.cardCanon);
         const offset = scene.sourceQuote && visible.indexOf(scene.sourceQuote,lastOffset);
         if (!scene.shot || !scene.sourceQuote || offset < 0) {
             throw Error('第 ' + (index+1) + ' 格缺少有效的镜头方案或顺序对应的正文。');
@@ -70,8 +74,18 @@ function nearestComicAspect(candidates,ratio) {
     return candidates.reduce((best,candidate) => error(candidate) < error(best) ? candidate : best);
 }
 
+function comicCellRect([x,y,w,h]) {
+    const width = COMIC_PAGE_WIDTH-2*COMIC_INSET+COMIC_GAP;
+    const height = COMIC_PAGE_HEIGHT-2*COMIC_INSET+COMIC_GAP;
+    return {
+        x:Math.round(COMIC_INSET+x*width), y:Math.round(COMIC_INSET+y*height),
+        width:Math.round(w*width-COMIC_GAP), height:Math.round(h*height-COMIC_GAP)
+    };
+}
+
 export function comicPanelOptions(connection,draw,cell,index) {
-    const ratio = cell[2]*COMIC_PAGE_WIDTH/(cell[3]*COMIC_PAGE_HEIGHT);
+    const frame = comicCellRect(cell);
+    const ratio = frame.width/frame.height;
     const protocol = connection.imageProtocol;
     const seed = draw.seed == null ? null : (draw.seed+index) % 4294967296;
     let config = connection, options = {...draw,seed,count:1};
@@ -82,90 +96,27 @@ export function comicPanelOptions(connection,draw,cell,index) {
     } else if (Object.hasOwn(NATIVE_IMAGE_PROVIDERS,protocol)) {
         const {aspects} = nativeImageOptions(protocol,connection.imageModel);
         config = {...connection,[protocol+'Aspect']:nearestComicAspect(aspects.filter(aspect=>aspect!=='auto'),ratio)};
-    } else {
+    } else if (protocol!=='comfy') {
         config = {...connection,otherSize:nearestComicAspect(['1024x1024','1024x1536','1536x1024'],ratio)};
     }
     return {connection:config,draw:options};
 }
 
-const comicTextStyle = {
-    dialogue:{fill:'#fff',border:'#111827'},thought:{fill:'#fff',border:'#475569'},
-    caption:{fill:'#fff1c8',border:'#573f1d'},sfx:{fill:'#fff',border:'#111827'}
-};
-
-function comicLines(ctx,text,width) {
-    const lines = [];
-    for (const paragraph of text.split(/\r?\n/)) {
-        let line = '';
-        for (const char of Array.from(paragraph)) {
-            if (line && ctx.measureText(line+char).width > width) {
-                lines.push(line.trimEnd());
-                line = '';
-            }
-            line += char;
-        }
-        lines.push(line);
-    }
-    return lines;
+function fitComicArt(frame,image) {
+    const scale = Math.min(frame.width/image.naturalWidth,frame.height/image.naturalHeight);
+    const width = image.naturalWidth*scale, height = image.naturalHeight*scale;
+    return {x:frame.x+(frame.width-width)/2,y:frame.y+(frame.height-height)/2,width,height};
 }
 
-function measureComicLetters(ctx,entries,font,width,margin) {
-    const lineHeight = Math.ceil(font*1.27);
-    return entries.map(entry => {
-        const face = (entry.type === 'sfx' ? 'italic 800 ' : '650 ') + font + 'px "Noto Sans CJK SC","Noto Sans SC","Microsoft YaHei",sans-serif';
-        ctx.font = face;
-        const lines = comicLines(ctx,entry.text,width);
-        const boxWidth = Math.max(...lines.map(line=>ctx.measureText(line).width)) + margin*1.3;
-        return {...entry,face,lines,boxWidth,boxHeight:lines.length*lineHeight+margin,lineHeight};
-    });
-}
-
-function drawComicLetters(ctx,letters,x,y,w,h) {
-    const visible = letters.filter(entry=>entry.text);
-    if (!visible.length) return;
-    const margin = Math.round(Math.min(w,h)*0.025), gap = Math.ceil(margin*0.5);
-    const maxWidth = Math.floor(w*0.44)-margin;
-    const maxHeight = h-2*margin-gap;
-    let font = Math.max(14,Math.min(32,Math.floor(Math.min(w,h)*0.056)));
-    let boxes = measureComicLetters(ctx,visible,font,maxWidth,margin);
-    const sideHeight = (side) => boxes.filter(box=>box.anchor.endsWith(side)).reduce((sum,box)=>sum+box.boxHeight+gap,0);
-    while (font > 10 && Math.max(sideHeight('l'),sideHeight('r')) > maxHeight) {
-        font--;
-        boxes = measureComicLetters(ctx,visible,font,maxWidth,margin);
-    }
-    for (const anchor of Object.keys(COMIC_TEXT_ANCHORS)) {
-        const group = boxes.filter(box=>box.anchor===anchor);
-        const bottom = anchor.startsWith('b'), right = anchor.endsWith('r');
-        let top = bottom ? y+h-margin-group.reduce((sum,box)=>sum+box.boxHeight+gap,0)+gap : y+margin;
-        for (const {type,face,lines,boxWidth,boxHeight,lineHeight} of group) {
-            const t = comicTextStyle[type];
-            const left = right ? x+w-margin-boxWidth : x+margin;
-            ctx.font = face;
-            ctx.lineWidth = Math.max(2,Math.round(font/12));
-            if (type !== 'sfx') {
-                ctx.beginPath();
-                ctx.roundRect(left,top,boxWidth,boxHeight,type === 'caption' ? 4 : margin*0.62);
-                ctx.fillStyle = t.fill;
-                ctx.fill();
-                ctx.strokeStyle = t.border;
-                if (type === 'thought') ctx.setLineDash([5,4]);
-                ctx.stroke();
-                ctx.setLineDash([]);
-                ctx.fillStyle = '#101827';
-            } else {
-                ctx.lineWidth = Math.max(3,Math.round(font/6));
-                ctx.strokeStyle = t.border;
-                ctx.fillStyle = t.fill;
-            }
-            ctx.textBaseline = 'middle';
-            for (const [i,line] of lines.entries()) {
-                const dx = left+margin*0.65, dy = top+margin/2+lineHeight*(i+0.5);
-                if (type === 'sfx') ctx.strokeText(line,dx,dy);
-                ctx.fillText(line,dx,dy);
-            }
-            top += boxHeight+gap;
-        }
-    }
+function layoutComicArt(ctx,frame,image,letters,areas) {
+    const inside = letters.filter(entry=>entry.anchor!=='margin');
+    const outside = letters.filter(entry=>entry.anchor==='margin' && entry.text?.trim());
+    const margin = outside.length ? comicMarginLetters(ctx,frame,outside) : {height:0,rows:[]};
+    const art = fitComicArt({...frame,height:frame.height-margin.height},image);
+    const rows = placeComicLetters(ctx,art,inside,areas);
+    if (rows) return {art,rows:[...rows,...margin.rows]};
+    const fallback = comicMarginLetters(ctx,frame,letters);
+    return {art:fitComicArt({...frame,height:frame.height-fallback.height},image),rows:fallback.rows};
 }
 
 async function comicImage(host,blob) {
@@ -179,9 +130,7 @@ async function comicImage(host,blob) {
 }
 
 export async function drawComicPage(host,canvas,spec,page,panels,loadImage,strict=false) {
-    const inset = 22, gap = 15;
     const pageWidth = COMIC_PAGE_WIDTH, pageHeight = COMIC_PAGE_HEIGHT;
-    const areaWidth = pageWidth-2*inset+gap, areaHeight = pageHeight-2*inset+gap;
     const first = page*spec.cells.length;
     const cells = panels.slice(first,first+spec.cells.length);
     const images = await Promise.all(cells.map(async panel => {
@@ -195,32 +144,27 @@ export async function drawComicPage(host,canvas,spec,page,panels,loadImage,stric
     if (!ctx) throw Error('当前浏览器无法绘制漫画页。');
     ctx.fillStyle = '#fff';
     ctx.fillRect(0,0,pageWidth,pageHeight);
-    spec.cells.forEach(([px,py,pw,ph],index) => {
-        const x = Math.round(inset+px*areaWidth), y = Math.round(inset+py*areaHeight);
-        const w = Math.round(pw*areaWidth-gap), h = Math.round(ph*areaHeight-gap);
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(x,y,w,h);
-        ctx.clip();
-        ctx.fillStyle = '#eaf3fc';
-        ctx.fillRect(x,y,w,h);
+    spec.cells.forEach((cell,index) => {
+        const frame = comicCellRect(cell);
+        const {x,y,width,height} = frame;
+        const panel = cells[index];
+        const letters = panel?.letters ?? [];
         const image = images[index];
         if (image) {
-            const scale = Math.min(w/image.naturalWidth,h/image.naturalHeight);
-            const dw = image.naturalWidth*scale, dh = image.naturalHeight*scale;
-            ctx.fillStyle = '#172334';
-            ctx.fillRect(x,y,w,h);
-            ctx.drawImage(image,x+(w-dw)/2,y+(h-dh)/2,dw,dh);
+            const {art,rows} = layoutComicArt(ctx,frame,image,letters,panel.letterAreas);
+            ctx.fillStyle = COMIC_ART_EDGE;
+            ctx.fillRect(x,y,width,height);
+            ctx.drawImage(image,art.x,art.y,art.width,art.height);
+            paintComicLetters(ctx,rows);
         } else {
-            ctx.font = '650 34px "Noto Sans SC",sans-serif';
+            ctx.fillStyle = '#eaf3fc';
+            ctx.fillRect(x,y,width,height);
+            ctx.font = '600 34px sans-serif';
             ctx.fillStyle = '#395b7c';
+            ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
-            ctx.fillText('第 '+(first+index+1)+' 格',x+24,y+h/2);
+            ctx.fillText('第 '+(first+index+1)+' 格',x+24,y+height/2);
+            paintComicLetters(ctx,comicMarginLetters(ctx,frame,letters).rows);
         }
-        drawComicLetters(ctx,cells[index]?.letters ?? [],x,y,w,h);
-        ctx.strokeStyle = '#172334';
-        ctx.lineWidth = 4;
-        ctx.strokeRect(x,y,w,h);
-        ctx.restore();
     });
 }

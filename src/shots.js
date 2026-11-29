@@ -62,7 +62,8 @@ export function renderShot(plan, protocol) {
         grok: 'Use the stated left-to-right and foreground-to-background arrangement. Make it clear who initiates each action and who receives it.'
     };
     const base = tagMode
-        ? shotList(framing,camera,layout,plan.base,lighting,focus)
+        ? (plan.userDirected ? shotList(focus,framing,camera,layout,plan.base,lighting) :
+            shotList(framing,camera,layout,plan.base,lighting,focus))
         : shotSentences([plan.base,...Object.entries({Framing:framing, Camera:camera, Layout:layout, Focus:focus, Lighting:lighting})
             .map(([label,value]) => value && label + ': ' + value), interactionsText,providerDirections[protocol]]);
     const characters = plan.characters.map(role => {

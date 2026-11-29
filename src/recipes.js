@@ -69,6 +69,6 @@ export function encodeRecipeFile(recipe) {
 }
 
 export function comparableRecipe(record,connection) {
-    return !!record?.requestPlan && record.model === connection.imageModel &&
+    return Object.hasOwn(RECIPE_ROUTES,recipeRoute(connection)) && !!record?.requestPlan && record.model === connection.imageModel &&
         recipeRoute({imageProtocol:record.imageProtocol || 'nai',imageProvider:record.imageProvider || 'official'}) === recipeRoute(connection);
 }

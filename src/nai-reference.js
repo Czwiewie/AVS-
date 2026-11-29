@@ -39,7 +39,7 @@ export async function prepareNaiPortrait(host,source,v5) {
     } finally { host.URL.revokeObjectURL(url); }
 }
 
-export function preciseReferenceParameters(data,options,v5) {
+export function preciseReferenceParameters(data,options,v5,type='character') {
     const max = v5 ? 5 : 1;
     const strength = Number(v5 ? options.strength5 : options.strength45);
     const fidelity = v5 ? 1 : Number(options.fidelity45);
@@ -47,7 +47,7 @@ export function preciseReferenceParameters(data,options,v5) {
         !Number.isFinite(fidelity) || fidelity < 0 || fidelity > 1) throw Error('NAI 精确参考的图片或参数无效。');
     return {
         director_reference_images:[data],
-        director_reference_descriptions:[{caption:{base_caption:'character',char_captions:[]},legacy_uc:false}],
+        director_reference_descriptions:[{caption:{base_caption:type,char_captions:[]},legacy_uc:false}],
         director_reference_information_extracted:[1],
         director_reference_strength_values:[strength],
         director_reference_secondary_strength_values:[v5 ? 0 : Number((1-fidelity).toFixed(3))]

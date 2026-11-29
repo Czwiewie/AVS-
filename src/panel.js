@@ -1,9 +1,12 @@
 import {COMIC_LAYOUTS} from './comics.js';
 import {MODEL_NAMES} from './api.js';
 import {NATIVE_IMAGE_PROVIDERS, nativeImageOptions} from './image-providers.js';
+import {DRAW_BRIEF_FIELDS} from './planning.js';
+import {ARTIST_NAME_LIMIT, ARTIST_PROMPT_LIMIT} from './anime-art.js';
+import {ARTIST_SOURCES} from './artist-sources.js';
 
 export const STUDIO_PAGES = {
-    draw:'绘图', comic:'漫画', prompts:'提示词', identity:'角色参考', styles:'画风', gallery:'历史', settings:'连接'
+    draw:'绘图', comic:'漫画', prompts:'提示词', identity:'角色参考', styles:'画风', gallery:'生图历史', settings:'连接'
 };
 
 export const CANVASES = {'832x1216':'竖幅', '1216x832':'横幅', '1024x1024':'方形',
@@ -40,13 +43,23 @@ export function workshopPanel(samplers) {
     <header><h2>AVS 视觉工坊</h2><button type="button" data-field="close">关闭</button></header>
     <nav class="studio-nav" aria-label="视觉工坊页面">${tabButtons}</nav>
     <div class="studio-scroll" data-field="scroll">
+      <div class="studio-card studio-stack studio-artist-controls" data-field="artistControls">
+        <label>当前画师串<select data-field="artistChoice" data-lock></select></label>
+        <div class="studio-grid">
+          <a class="studio-artist-source" data-field="artistBrowse" href="${ARTIST_SOURCES.gallery.href}" target="_blank" rel="noopener noreferrer">选择画师串</a>
+          <button type="button" data-field="artistManage" data-jump="styles" data-lock>管理画师串</button>
+        </div>
+        <p class="studio-note" data-field="artistModeNote" hidden></p>
+      </div>
       <section data-page="draw">
         <fieldset class="studio-models" data-field="naiModelRow">
           <legend data-field="naiModelLabel">生图模型</legend>
           <div class="studio-model-buttons">${modelButtons}</div>
           <input type="hidden" data-field="naiModel">
         </fieldset>
-        <p class="studio-note">最高画风标准 · 碧蓝航线式二维立绘</p>
+        <p class="studio-note" data-field="defaultArtNote">默认画风 · 碧蓝航线式二维立绘</p>
+        <label class="studio-check"><input type="checkbox" data-field="drawFandom" data-lock>自动识别同人</label>
+        <p class="studio-note" data-field="fandomStatus" role="status" hidden></p>
         <p class="studio-note" data-field="excerpt"></p>
         <div class="studio-row" data-field="passageActions">
           <button type="button" data-field="pickPassage" data-lock aria-expanded="false">指定正文片段</button>
@@ -92,7 +105,7 @@ export function workshopPanel(samplers) {
           </div>
           <p class="studio-note" data-field="otherDraw" hidden></p>
         </details>
-        <details class="studio-card studio-stack">
+        <details class="studio-card studio-stack" data-field="expertRecipeBox">
           <summary>专家配方</summary>
           <p class="studio-note" data-field="recipeRoute"></p>
           <label>本线路配方<select data-field="recipeList" data-lock></select></label>
@@ -145,8 +158,25 @@ export function workshopPanel(samplers) {
 
       </section>
 
+      <dialog class="studio-library-window studio-brief-window" data-field="drawBrief" aria-labelledby="avs-brief-title">
+        <header><h2 id="avs-brief-title">本轮想画什么？</h2><button type="button" data-field="drawBriefBack" autofocus>返回</button></header>
+        <form class="studio-brief-form" data-field="drawBriefForm">
+          <div class="studio-scroll studio-stack">
+            <p class="studio-note" data-field="drawBriefSource"></p>
+            <p class="studio-note">每项都可以留空。填写的要求与正文有出入时，以你这次填写的为准。</p>
+            <div class="studio-grid">${Object.entries(DRAW_BRIEF_FIELDS).slice(0,4).map(([key,{label,max,hint}])=>
+                `<label>${label}<input name="${key}" maxlength="${max}" placeholder="${hint}" autocomplete="off"></label>`).join('')}</div>
+            ${Object.entries(DRAW_BRIEF_FIELDS).slice(4).map(([key,{label,max,hint}])=>
+                `<label>${label}<textarea name="${key}" maxlength="${max}" rows="2" placeholder="${hint}"></textarea></label>`).join('')}
+          </div>
+          <footer><button class="studio-primary" type="submit">开始生成</button></footer>
+        </form>
+      </dialog>
+
       <section data-page="comic" hidden>
         <p class="studio-note" data-field="comicSource"></p>
+        <label class="studio-check"><input type="checkbox" data-field="comicFandom" data-lock>自动识别同人</label>
+        <p class="studio-note" data-field="comicFandomStatus" role="status" hidden></p>
         <div class="studio-grid">
           <label>每页版式<select data-field="comicLayout" data-lock>${Object.entries(COMIC_LAYOUTS).map(([key,layout]) =>
               `<option value="${key}">${layout.name}</option>`).join('')}</select></label>
@@ -162,6 +192,7 @@ export function workshopPanel(samplers) {
             <button type="button" data-field="comicExport" data-lock>下载本页 PNG</button>
           </div>
           <canvas class="studio-comic-canvas" data-field="comicCanvas" role="img" aria-label="当前漫画页预览"></canvas>
+          <button type="button" data-field="comicScan" data-lock>识别本页落字区</button>
           <label>当前画格<select data-field="comicPanel" data-lock></select></label>
           <p class="studio-note" data-field="comicQuote"></p>
           <div class="studio-row">
@@ -176,6 +207,8 @@ export function workshopPanel(samplers) {
               <button type="button" data-field="comicEarlier" data-lock>移到前一格</button>
               <button type="button" data-field="comicLater" data-lock>移到后一格</button>
             </div>
+            <label class="studio-check"><input type="checkbox" data-field="comicAutoScan" data-lock>出图后自动识别落字区</label>
+            <p class="studio-note">按页将画格缩略图发送到「连接」中配置的视觉模型。白字黑描边优先排在画内留白，拥挤画格使用格外留白。</p>
             <div class="studio-stack" data-field="comicLetters"></div>
             <button type="button" data-field="comicAddLetter" data-lock>添加文字</button>
           </details>
@@ -197,7 +230,7 @@ export function workshopPanel(samplers) {
         </details>
         <label><span data-field="positiveLabel">正面提示词</span><textarea data-field="positive" rows="4" data-lock placeholder="场景、人数、动作、镜头和光影"></textarea></label>
         <label>负面提示词<textarea data-field="negative" rows="2" data-lock></textarea></label>
-        <label class="studio-check"><input type="checkbox" data-field="applyStyle" data-lock>使用参考图的局部色彩和辅光</label>
+        <label class="studio-check" data-field="applyStyleGroup"><input type="checkbox" data-field="applyStyle" data-lock>使用所选画风</label>
         <div class="studio-row"><h3>独立人物提示词</h3><button type="button" data-field="addRole" data-lock>添加人物</button></div>
         <div class="studio-stack" data-field="roles"></div>
         <button class="studio-secondary" type="button" data-field="drawDraft" data-lock>按这份提示词生成</button>
@@ -243,16 +276,36 @@ export function workshopPanel(samplers) {
       </section>
 
       <section data-page="styles" hidden>
-        <h3>画风库</h3>
-        <p class="studio-note">碧蓝航线立绘为最高标准。参考图仅补充相容的局部色彩和辅光。</p>
+        <details class="studio-card">
+          <summary>更多画师串来源</summary>
+          <div class="studio-stack">${Object.values(ARTIST_SOURCES).map(({name,href,note})=>
+            `<a class="studio-artist-source" href="${href}" target="_blank" rel="noopener noreferrer">${name}</a><p class="studio-note">${note}</p>`).join('')}</div>
+        </details>
+        <div class="studio-card studio-stack">
+          <h3>管理画师串</h3>
+          <label>选择要编辑的画师串<select data-field="artistEdit" data-lock></select></label>
+          <label>名称<input data-field="artistName" maxlength="${ARTIST_NAME_LIMIT}" data-lock></label>
+          <label>正面画师串<textarea data-field="artistPositive" rows="4" maxlength="${ARTIST_PROMPT_LIMIT}" data-lock placeholder="粘贴画师标签、权重或画风描述"></textarea></label>
+          <label>负面词（可选）<textarea data-field="artistNegative" rows="2" maxlength="${ARTIST_PROMPT_LIMIT}" data-lock></textarea></label>
+          <p class="studio-note">画风词、权重和顺序按原文保存。可在正面用 <code>{{scene}}</code> 指定场景位置，负面用 <code>{{negative}}</code> 指定本轮排除词的位置。</p>
+          <div class="studio-row">
+            <label class="studio-file">导入 TXT / JSON<input data-field="artistImport" type="file" accept=".txt,.json,text/plain,application/json" data-lock></label>
+            <button type="button" class="studio-primary" data-field="artistSave" data-lock>保存新串并启用</button>
+            <button type="button" data-field="artistUpdate" data-lock>更新所选</button>
+            <button type="button" data-field="artistDelete" data-lock>删除所选</button>
+          </div>
+        </div>
+        <h3>默认画风参考</h3>
+        <p class="studio-note">上传后本轮使用这张图的画风。画面内容按当前剧情和要求绘制。</p>
         <label>当前参考<select data-field="styles" data-lock></select></label>
         <label class="studio-file">上传参考图并提取画风<input data-field="upload" type="file" accept="image/png,image/jpeg,image/webp" data-lock></label>
+        <label class="studio-check" data-field="sendNaiStyleRow"><input type="checkbox" data-field="sendNaiStyle" data-lock>NAI 同时发送画风原图（额外消耗点数）</label>
         <details class="studio-card" open>
           <summary>编辑或新建画风</summary>
           <label>预设名称<input data-field="styleName" maxlength="70" data-lock></label>
           <div class="studio-grid" data-field="styleFields"></div>
-          <label>参考正面词（仅保存）<textarea data-field="stylePositive" rows="3" data-lock></textarea></label>
-          <label>参考负面词（仅保存）<textarea data-field="styleNegative" rows="2" data-lock></textarea></label>
+          <label>补充画风要求<textarea data-field="stylePositive" rows="3" data-lock></textarea></label>
+          <label>画风排除项<textarea data-field="styleNegative" rows="2" data-lock></textarea></label>
           <div class="studio-row">
             <button type="button" data-field="styleUpdate" data-lock>更新所选画风</button>
             <button type="button" data-field="styleNew" data-lock>另存为新画风</button>
@@ -262,10 +315,23 @@ export function workshopPanel(samplers) {
       </section>
 
       <section data-page="gallery" hidden>
-        <h3>所选画面的生图历史</h3>
+        <div class="studio-grid">
+          <button type="button" class="studio-primary" data-field="openComicLibrary" data-lock>漫画库</button>
+          <button type="button" class="studio-primary" data-field="openImageLibrary" data-lock>插图库</button>
+        </div>
+      </section>
+
+      <dialog class="studio-library-window" data-field="imageLibrary" aria-labelledby="avs-image-library-title">
+        <header><h2 id="avs-image-library-title">插图库</h2><button type="button" data-field="closeImageLibrary" autofocus>返回</button></header>
+        <div class="studio-scroll studio-stack">
         <p class="studio-note" data-field="historyLabel"></p>
         <div class="studio-gallery" data-field="history"></div>
+        <div class="studio-row">
+          <button type="button" data-field="imageHistoryPrev">上一批</button>
+          <button type="button" data-field="imageHistoryNext">下一批</button>
+        </div>
         <figure data-field="historyDetail" hidden>
+          <button type="button" data-field="imageHistoryBack">返回列表</button>
           <button class="studio-image-button" type="button" data-field="historyZoom" aria-label="查看原图"><img data-field="historyImage" alt="历史插画"></button>
           <p data-field="historyMeta"></p>
           <details class="studio-card" data-field="metadataBox">
@@ -275,11 +341,16 @@ export function workshopPanel(samplers) {
           </details>
           <div class="studio-row">
             <a data-field="historyDownload">下载原图</a>
+            <button type="button" data-field="insertHistoryArt" data-lock>插入正文</button>
             <button type="button" data-field="redrawHistory" data-lock hidden>重画这张</button>
             <button type="button" data-field="recipeCompare" data-lock hidden>以当前配方对照</button>
             <button type="button" data-field="reuse" data-lock>载入提示词与参数</button>
             <button type="button" data-field="removeImage" data-lock>删除记录</button>
           </div>
+          <form class="studio-row" data-field="imageRename">
+            <label class="studio-grow">插画名称<input data-field="imageName" maxlength="54" required></label>
+            <button type="submit" data-lock>保存名称</button>
+          </form>
         </figure>
         <details class="studio-card" data-field="compareBox" hidden>
           <summary>并排比较生成结果</summary>
@@ -296,13 +367,77 @@ export function workshopPanel(samplers) {
             </figure>
           </div>
         </details>
-      </section>
+        </div>
+      </dialog>
+
+      <dialog class="studio-library-window" data-field="comicLibrary" aria-labelledby="avs-comic-library-title">
+        <header><h2 id="avs-comic-library-title">漫画库</h2><button type="button" data-field="closeComicLibrary" autofocus>返回</button></header>
+        <div class="studio-scroll studio-stack">
+          <p class="studio-note" data-field="comicHistoryStatus" role="status"></p>
+          <div class="studio-gallery studio-comic-gallery" data-field="comicHistoryCards"></div>
+          <div class="studio-row">
+            <button type="button" data-field="comicHistoryPrev">上一批</button>
+            <button type="button" data-field="comicHistoryNext">下一批</button>
+          </div>
+          <figure data-field="comicHistoryDetail" hidden>
+            <div class="studio-row">
+              <button type="button" data-field="comicHistoryBack">返回列表</button>
+              <label class="studio-grow">预览页<select data-field="comicHistoryPage"></select></label>
+              <button type="button" data-field="comicHistoryDownload">下载本页 PNG</button>
+              <button type="button" data-field="comicHistoryInsert">把本页插入正文</button>
+            </div>
+            <canvas class="studio-comic-canvas" data-field="comicHistoryCanvas" role="img" aria-label="已保存漫画页"></canvas>
+            <details class="studio-card">
+              <summary>查看出图参数与提示词</summary>
+              <label>画格<select data-field="comicHistoryPanel"></select></label>
+              <label data-field="comicHistoryVersionLabel">版本<select data-field="comicHistoryVersion"><option value="current">当前</option><option value="previous">上一版</option></select></label>
+              <dl class="studio-metadata" data-field="comicHistoryParams"></dl>
+              <pre class="studio-prompt-view" data-field="comicHistoryPrompt"></pre>
+            </details>
+            <form class="studio-row" data-field="comicHistoryRename">
+              <label class="studio-grow">漫画名称<input data-field="comicHistoryName" maxlength="54" required></label>
+              <button type="submit">保存名称</button>
+            </form>
+            <div class="studio-row">
+              <button type="button" data-field="comicHistoryClearPage">删除本页画格</button>
+              <button type="button" data-field="comicHistoryDelete">删除漫画</button>
+            </div>
+          </figure>
+        </div>
+      </dialog>
+
+      <dialog class="studio-library-window studio-insert-window" data-field="chatArtDialog" aria-labelledby="avs-chat-art-title">
+        <header><h2 id="avs-chat-art-title">插入正文</h2><button type="button" data-field="chatArtBack" autofocus>返回</button></header>
+        <div class="studio-scroll studio-stack">
+          <p class="studio-note" data-field="chatArtTitle"></p>
+          <label>插到哪一楼<select data-field="chatArtFloor"></select></label>
+          <div class="studio-grid" data-field="chatArtPlace">
+            <label>正文段落<select data-field="chatArtBlock"></select></label>
+            <label>插入位置<select data-field="chatArtPosition">
+              <option value="after">段落之后</option>
+              <option value="before">段落之前</option>
+              <option value="cursor">在光标处</option>
+            </select></label>
+          </div>
+          <label>查看本段，点正文可定位到光标处<textarea data-field="chatArtText" rows="5" readonly></textarea></label>
+          <details class="studio-card" data-field="chatArtManage" hidden>
+            <summary>本楼已插入的图片</summary>
+            <div class="studio-stack" data-field="chatArtAttached"></div>
+          </details>
+        </div>
+        <footer class="studio-stack">
+          <p data-field="chatArtStatus" class="studio-note" role="status"></p>
+          <button type="button" class="studio-primary" data-field="chatArtInsert">确认插入</button>
+        </footer>
+      </dialog>
 
       <section data-page="settings" hidden>
         <h3>API 连接</h3>
         <div class="studio-card studio-stack">
           <h4>视觉提示词 API</h4>
           <label>API 地址<input data-field="visionBase" type="url" data-lock></label>
+          <label>联网识别模型（可选）<input data-field="fandomSearchModel" autocomplete="off" data-lock placeholder="留空沿用视觉模型"></label>
+          <p class="studio-note">开启同人识别时，提示词连接需支持联网搜索。该连接也用于读取所选的角色设定。</p>
           <div class="studio-row"><label class="studio-grow">视觉模型名<input data-field="visionModel" autocomplete="off" data-lock></label>
             <button type="button" data-field="models" data-lock>获取模型</button></div>
           <label>视觉 API 密钥<input data-field="visionKey" type="password" autocomplete="off" data-lock></label>
@@ -315,6 +450,7 @@ export function workshopPanel(samplers) {
           <label>使用的接口<select data-field="imageProvider" data-lock>
             <option value="official">NovelAI 官方生图 API</option>
             <option value="other">其它生图 API</option>
+            <option value="comfy">ComfyUI 工作流</option>
           </select></label>
           <div class="studio-stack" data-field="officialConnection">
             <label>API 地址<input data-field="naiBase" type="url" readonly></label>
@@ -346,6 +482,26 @@ export function workshopPanel(samplers) {
             </div>
             ${nativeImageConnection('grok')}
             ${nativeImageConnection('gemini')}
+          </div>
+          <div class="studio-stack" data-field="comfyConnection" hidden>
+            <label>ComfyUI 地址<input data-field="comfyBase" type="url" placeholder="http://192.168.1.20:8188" data-lock></label>
+            <button type="button" data-field="comfyTest" data-lock>测试连接</button>
+            <details class="studio-card">
+              <summary>认证（可选）</summary>
+              <label>访问令牌<input data-field="comfyKey" type="password" autocomplete="off" data-lock></label>
+            </details>
+            <label class="studio-file">导入 API 格式工作流<input data-field="comfyImport" type="file" accept=".json,application/json" data-lock></label>
+            <p class="studio-note" data-field="comfyStatus"></p>
+            <label>提示词格式<select data-field="comfyPromptMode" data-lock>
+              <option value="tags">标签（适合 SDXL 等）</option>
+              <option value="prose">自然语言（适合 FLUX 等）</option>
+            </select></label>
+            <details class="studio-card studio-stack" data-field="comfyBindings" hidden>
+              <summary>工作流节点设置</summary>
+              <label>正面词<select data-field="comfyPositive" data-lock></select></label>
+              <label>负面词<select data-field="comfyNegative" data-lock></select></label>
+              <label>回图节点<select data-field="comfyOutput" data-lock></select></label>
+            </details>
           </div>
           <label class="studio-check"><input data-field="remember" type="checkbox" data-lock>在此浏览器记住密钥</label>
         </div>
