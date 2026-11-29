@@ -1,12 +1,12 @@
 {
-  "display_name": "AVS 视觉工坊 · 独立版",
+  "display_name": "AVS 视觉工坊 · R1.2.24 实验版",
   "loading_order": 40,
   "requires": [],
   "optional": [],
   "dependencies": [],
   "js": "studio-entry.js",
   "author": "AVS Project",
-  "version": "1.2.13",
+  "version": "1.2.24",
   "minimum_client_version": "1.19.0",
   "css": "src/style.css"
 }
