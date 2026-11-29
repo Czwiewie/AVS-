@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import {MODELS, planComic, makeImageRequest} from '../src/api.js';
+import {MODELS, planComic, makeImageRequest, scanComicArt} from '../src/api.js';
 import {snapshotRecipe, readRecipe, encodeRecipeFile, decodeRecipeFile, comparableRecipe} from '../src/recipes.js';
-import {comicSpec, comicSourceKey, normalizeComicPlan, comicPanelOptions, drawComicPage} from '../src/comics.js';
+import {COMIC_LAYOUTS, comicSpec, comicSourceKey, normalizeComicPlan, comicPanelOptions, drawComicPage} from '../src/comics.js';
+import {readComicAreas, placeComicLetters} from '../src/comic-lettering.js';
 import {createComicView} from '../src/comic-view.js';
 import {workshopPanel} from '../src/panel.js';
 
@@ -75,14 +76,14 @@ for (const connection of [nai,gpt,gemini,grok]) {
 }
 console.log('PASS one storyboard request, chronology, simplified lettering and separate four-route panel payloads');
 
-const texts=[], frameCalls=[], decoded=[];
+const texts=[], strokes=[], artDraws=[];
 const dummy = ()=>{};
 const canvasContext = {
-    save:dummy, restore:dummy, beginPath:dummy, clip:dummy, fillRect:dummy,
-    roundRect:dummy, stroke:dummy, fill:dummy, strokeRect:dummy, setLineDash:dummy,
-    moveTo:dummy,lineTo:dummy, closePath:dummy, strokeText:dummy,
-    rect:(...args)=>frameCalls.push(args), drawImage: (...args)=>decoded.push(args),
-    measureText:line=>({width:line.length*15}),fillText:(txt,x,y)=>texts.push({txt,x,y})
+    save:dummy, restore:dummy, fillRect:dummy,
+    drawImage:(...args)=>artDraws.push(args),
+    measureText(line) {return {width:Array.from(line).length*Number(this.font.match(/(\d+)px/)[1])};},
+    fillText(text,x,y) {texts.push({text,x,y,color:this.fillStyle});},
+    strokeText(text,x,y) {strokes.push({text,x,y,color:this.strokeStyle});}
 };
 class Elements {
     value=''; hidden=false; disabled=false; textContent=''; children=[]; dataset={}; files=[];
@@ -106,10 +107,62 @@ await assert.rejects(drawComicPage(host,canvas,spec,0,record.panels,()=>null,tru
 await drawComicPage(host,canvas,spec,0,record.panels,()=>null);
 assert.equal(canvas.width,1200);
 assert.equal(canvas.height,1800);
-assert.deepEqual(new Set(texts.filter(x=>/起风|叮铃|拿好/.test(x.txt)).map(x=>x.txt)),
+assert.deepEqual(new Set(texts.filter(x=>/起风|叮铃|拿好/.test(x.text)).map(x=>x.text)),
     new Set(['听，起风了。','叮铃','把灯拿好。']));
-assert(frameCalls.every(([x,y,w,h])=>x>=0&&y>=0&&x+w<=1200&&y+h<=1800));
-console.log('PASS visual page geometry and independent text overlay');
+console.log('PASS page size and independent preview text');
+
+const regions = {usable:true,faces:[[0,0,380,405]],bodies:[[0,400,390,1000]],
+    props:[[400,480,720,850]],spaces:[[0,0,380,400],[520,40,990,420]]};
+assert.equal(readComicAreas({...regions,spaces:[[0,500,1000,1001]]}),null);
+const validRegions=readComicAreas(regions);
+const sceneRect = {x:100,y:110,width:600,height:600};
+const dialogue = {type:'dialogue',anchor:'tl',text:'前辈醒了。'};
+const [placement] = placeComicLetters(canvasContext,sceneRect,[dialogue],validRegions);
+assert(placement.x>=412 && placement.y>=134); // right-hand wall wins over preferred corner on the face
+assert.equal(placeComicLetters(canvasContext,sceneRect,[dialogue],{...validRegions,spaces:[regions.faces[0]]}),null);
+assert.equal(placeComicLetters(canvasContext,sceneRect,[dialogue],{...validRegions,spaces:[regions.props[0]]}),null);
+assert.equal(placeComicLetters(canvasContext,sceneRect,[dialogue],{...validRegions,spaces:[regions.bodies[0]]}),null);
+
+for (const layout of Object.keys(COMIC_LAYOUTS)) {
+    const layoutSpec=comicSpec(layout,1);
+    const panels=layoutSpec.cells.map((_,i)=>({
+        imageId:'art-'+i,
+        letters:['dialogue','thought','caption','sfx'].map((type,j)=>({
+            type,anchor:'auto',text:String.fromCodePoint(0x7532+i*4+j).repeat(60)
+        }))
+    }));
+    texts.length=0;
+    strokes.length=0;
+    artDraws.length=0;
+    await drawComicPage(host,canvas,layoutSpec,0,panels,()=>true,true);
+    assert(artDraws.every(([,x,y,w,h])=>x>=0 && y>=0 && x+w<=1200 && y+h<=1800 && Math.abs(w/h-832/1216)<1e-8));
+    assert.deepEqual(texts.map(row=>row.text),strokes.map(row=>row.text));
+    assert(texts.every(row=>row.color==='#fff')&&strokes.every(row=>row.color==='#000'));
+    panels.forEach(({letters},i)=>{
+        const [,,y,,h]=artDraws[i];
+        for (const {text} of letters) {
+            const ink=texts.filter(row=>text.startsWith(row.text));
+            assert.equal(ink.map(row=>row.text).join(''),text);
+            assert(ink.every(row=>row.y>y+h && row.y<1800));
+        }
+    });
+}
+console.log('PASS face/body/prop avoidance, unboxed outlines and intact fallback across all page layouts');
+
+const scans=[];
+globalThis.fetch=async (url,options)=>{
+    const content=JSON.parse(options.body).messages[1].content;
+    assert.equal(url,'https://vision.test/v1/chat/completions');
+    assert.deepEqual(content.map(item=>item.text ?? item.image_url.url),['Panel 1','data:image/jpeg;base64,AA','Panel 2','data:image/jpeg;base64,AB']);
+    scans.push(content);
+    return Response.json({choices:[{message:{content:JSON.stringify({panels:[
+        {...regions,panel:1},{panel:2,usable:false}
+    ]})}}]});
+};
+assert.deepEqual(await scanComicArt({visionBase:'https://vision.test/v1',visionModel:'fixture',visionKey:'test'},
+    ['data:image/jpeg;base64,AA','data:image/jpeg;base64,AB']),[validRegions,null]);
+assert.equal(scans.length,1);
+console.log('PASS one labelled multi-image scan with individually validated artwork coordinates');
 
 const fields=new Map();
 const field=name=>{
@@ -119,7 +172,7 @@ const field=name=>{
 field('comicLayout').value='story';
 field('comicPages').value='1';
 let shownSource=source, stillValid=true, current, busy=false, failSecond=true, serial=0, draftCalls=0, downloadCount=0, savedWrites=[];
-const art=new Map(), renderCalls=[], keys=[];
+const art=new Map(), renderCalls=[], keys=[], scanBatches=[];
 const mockLibrary={
     async getComic(key){keys.push(key);return current?.key===key ? structuredClone(current.value) : undefined;},
     async getComicArt(id){return art.get(id);},
@@ -138,8 +191,14 @@ const view=createComicView({host,field,library:mockLibrary,isActive:()=>true,bus
     renderImage:async (_,cell,index)=>{
         renderCalls.push(index); assert(cell.length===4);
         if (index===1 && failSecond) throw Error('simulated 429');
-        return new Blob(['panel '+index],{type:'image/png'});
+        return {blob:new Blob(['panel '+index],{type:'image/png'}),
+            generation:{model:'gpt-image-2',plan:{base:'actual request '+renderCalls.length}}};
     },generationOptions:()=>({}),
+    autoScan:()=>true,
+    scanArt:async blobs=>{
+        scanBatches.push(await Promise.all(blobs.map(blob=>blob.text())));
+        return blobs.map(()=>structuredClone(validRegions));
+    },
     run:async action=>{
         busy=true;view.availability();
         try { return await action(new AbortController().signal);}
@@ -163,17 +222,26 @@ failSecond=false;
 await field('comicGenerate').onclick();
 assert.deepEqual(renderCalls,[0,1,1,2]);
 assert.equal(current.value.panels.filter(panel=>panel.imageId).length,3);
+assert.deepEqual(scanBatches,[['panel 0','panel 1','panel 2']]);
+assert.deepEqual(current.value.panels[2].letterAreas,validRegions);
 await field('comicExport').onclick();
 assert.equal(downloadCount,1);
+assert.equal(scanBatches.length,1);
 field('comicPanel').value='panel-2';
 field('comicPanel').onchange();
 const previous=current.value.panels[1].imageId;
+const priorRequest=current.value.panels[1].generation;
 await field('comicSingle').onclick();
 assert.equal(current.value.panels[1].previousImageId,previous);
+assert.deepEqual(current.value.panels[1].previousGeneration,priorRequest);
+assert.notDeepEqual(current.value.panels[1].generation,priorRequest);
 assert.deepEqual(renderCalls,[0,1,1,2,1]);
 field('comicUndo').onclick();
 await tick();
 assert.equal(current.value.panels[1].imageId,previous);
+assert.deepEqual(current.value.panels[1].generation,priorRequest);
+assert.deepEqual(current.value.panels[1].letterAreas,validRegions);
+assert.deepEqual(scanBatches[1],['panel 1']);
 field('comicAddLetter').onclick();
 await tick();
 assert.equal(current.value.panels[1].letters.length,2);
