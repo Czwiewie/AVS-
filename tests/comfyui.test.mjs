@@ -119,7 +119,86 @@ test('connection probe uses the configured API prefix and checks the server resp
     globalThis.fetch=async (url,options)=>{
         assert.equal(new URL(url).pathname,'/api/system_stats');
         assert.equal(options.headers.Authorization,'Bearer sample');
-        return Response.json({system:{comfyui_version:'0.test'}});
+        return Response.json({system:{comfyui_version:'0.test'},devices:[]});
     };
     assert.equal(await testComfyConnection(connection.imageBase,'sample'),'0.test');
+});
+
+test('unconfirmed ComfyUI submissions expose duplicate-generation risk without automatically posting again',async()=>{
+    const original=globalThis.fetch;
+    const request=makeImageRequest(connection,plan,null,{seed:9});
+    try {
+        for (const reply of [
+            ()=>{throw new TypeError('connection lost');},
+            ()=>new Response('',{status:503}),
+            ()=>new Response('truncated response',{status:200}),
+            ()=>Response.json({number:1}),
+            ()=>Response.json({prompt_id:'not a valid id'})
+        ]) {
+            let posts=0;
+            globalThis.fetch=async (_url,options)=>{
+                assert.equal(options.method,'POST');
+                posts++;
+                return reply();
+            };
+            await assert.rejects(generate(connection,'',request),error=>{
+                assert.equal(error.comfySubmissionUnknown,true);
+                assert.equal(error.comfyTask,undefined);
+                assert.match(error.message,/提交状态未知.*队列和历史.*重复生成/);
+                return true;
+            });
+            assert.equal(posts,1);
+        }
+    } finally {globalThis.fetch=original;}
+});
+
+test('confirmed rejection and cancellation before sending do not claim an unknown submission',async()=>{
+    const original=globalThis.fetch;
+    const request=makeImageRequest(connection,plan,null,{seed:9});
+    let posts=0;
+    try {
+        globalThis.fetch=async ()=>{
+            posts++;
+            return Response.json({error:{message:'Invalid graph'}},{status:400});
+        };
+        await assert.rejects(generate(connection,'',request),error=>{
+            assert.equal(error.comfySubmissionUnknown,undefined);
+            assert.match(error.message,/HTTP 400.*Invalid graph/);
+            return true;
+        });
+        await assert.rejects(generate({...connection,imageBase:'invalid-url'},'',request),error=>{
+            assert.equal(error.comfySubmissionUnknown,undefined);
+            assert.match(error.message,/HTTP\(S\) 地址/);
+            return true;
+        });
+        const controller=new AbortController();
+        controller.abort();
+        await assert.rejects(generate(connection,'',request,controller.signal),error=>{
+            assert.equal(error.comfySubmissionUnknown,undefined);
+            assert.match(error.message,/已取消等待/);
+            return true;
+        });
+        assert.equal(posts,1);
+    } finally {globalThis.fetch=original;}
+});
+
+test('cancelling while the submission response is pending retains the unknown-status flag',async()=>{
+    const original=globalThis.fetch;
+    const request=makeImageRequest(connection,plan,null,{seed:9});
+    const controller=new AbortController();
+    let posts=0;
+    try {
+        globalThis.fetch=async (_url,options)=>{
+            posts++;
+            controller.abort();
+            options.signal.throwIfAborted();
+        };
+        await assert.rejects(generate(connection,'',request,controller.signal),error=>{
+            assert.equal(error.comfySubmissionUnknown,true);
+            assert.equal(error.comfyTask,undefined);
+            assert.match(error.message,/提交状态未知/);
+            return true;
+        });
+        assert.equal(posts,1);
+    } finally {globalThis.fetch=original;}
 });

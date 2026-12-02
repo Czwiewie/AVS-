@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AVS local browser smoke fixture</title>
+<link rel="stylesheet" href="../src/style.css">
+<style>body{font-family:system-ui;margin:0;background:#eff7ff;color:#17334a}#chat{height:60vh;overflow:auto;padding:20px}.mes{padding:16px;background:white;margin:12px}.mes_text{line-height:1.8}#extensionsMenu{padding:10px}#fixture-log{white-space:pre-wrap}</style>
+<div id="extensionsMenu"></div><main id="chat"></main><pre id="fixture-log"></pre>
+<script type="module">
+import {installStudio} from '../src/studio.js';
+
+// This fixture uses real browser DOM/IndexedDB/canvas with simulated providers.
+// It does not communicate with a user's SillyTavern or a paid image endpoint.
+const studioId='avs-illustration-studio',requests=[],hooks=[],eventHandlers=new Map();
+const story='月婵站在窗边，银色耳饰轻轻晃动。\n她抬手接过一杯清茶。\n她转向庭院，衣袖随风舒展。';
+const imageCanvas=document.createElement('canvas');imageCanvas.width=832;imageCanvas.height=1216;
+const paint=imageCanvas.getContext('2d');paint.fillStyle='#cbe6fa';paint.fillRect(0,0,832,1216);
+paint.fillStyle='#7e8cc7';paint.fillRect(260,220,312,780);paint.fillStyle='#fcf1e5';paint.beginPath();paint.ellipse(416,230,90,110,0,0,Math.PI*2);paint.fill();
+const image64=imageCanvas.toDataURL('image/png').split(',')[1];
+const ctx={chatId:'browser-smoke',characterId:0,name1:'玩家',name2:'叙述者',groupId:null,
+    characters:[{name:'Smoke card',avatar:'smoke-card.png',description:'An illustration fixture',data:{name:'Smoke card',description:'An illustration fixture',character_book:{entries:[]}}}],
+    chat:[{name:'玩家',is_user:true,mes:'请继续。',extra:{}},{name:'AI',mes:story,extra:{},swipe_id:0,swipes:[story],swipe_info:[{extra:{}}]}],
+    extensionSettings:{[studioId]:{visionBase:'https://fixture.test/v1',visionModel:'fixture-planner',imageProvider:'other',otherProtocol:'openai',
+        otherBase:'https://fixture.test/v1',otherModel:'gpt-image-2',otherSize:'1024x1536',otherReply:'default',comicAutoScan:false,
+        preferences:{contextCount:0,useArchive:true,toasts:false},draw:{width:832,height:1216,count:1,seed:7,steps:28,scale:5,rescale:0,sampler:'k_euler_ancestral'}}},
+    getCurrentChatId(){return this.chatId;},saveSettingsDebounced(){window.fixtureSavedSettings++;},
+    async saveChat(){window.fixtureSavedChat=structuredClone(ctx.chat);},
+    getRequestHeaders:()=>({'Content-Type':'application/json'}),
+    messageFormatter:{stage:{AFTER_MARKDOWN:'after'},addHook(fn){hooks.push(fn);}},
+    messageFormatting(raw,name,isSystem,isUser,index){
+        let html=String(raw).split('\n').map(line=>'<p>'+line+'</p>').join('');
+        for(const hook of hooks)html=hook(html,{messageId:index,isSystem,isReasoning:false}) ?? html;
+        return html;
+    },
+    updateMessageBlock(index,message){
+        const element=document.querySelector('.mes[mesid="'+index+'"] .mes_text');
+        if(element)element.innerHTML=this.messageFormatting(message.extra?.display_text ?? message.mes,message.name,false,message.is_user,index);
+    },
+    eventTypes:Object.fromEntries(['CHAT_CHANGED','CHARACTER_MESSAGE_RENDERED','MESSAGE_SWIPED','MESSAGE_EDITED','MESSAGE_DELETED',
+        'GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED','MESSAGE_RECEIVED'].map(key=>[key,key])),
+    eventSource:{on(name,fn){const list=eventHandlers.get(name)??[];list.push(fn);eventHandlers.set(name,list);},
+        off(name,fn){eventHandlers.set(name,(eventHandlers.get(name)??[]).filter(item=>item!==fn));},
+        async emit(name,...args){for(const fn of eventHandlers.get(name)??[])await fn(...args);}},
+    getPresetManager:()=>({getPresetList:()=>({preset_names:[]})})
+};
+window.fixtureSavedSettings=0;window.fixtureSavedChat=structuredClone(ctx.chat);
+window.SillyTavern={getContext:()=>ctx};
+const profile={character_id:'woman-1',name:'月婵',identity:{sex:'female'},status:{active:true},
+    visual59:{groups:{beauty:{'发色发质':{fact:'乌黑长发'}},clothing:{'服装':{fact:'白色灵丝长裙'}}}},
+    ng_items:[{slot:'上身外衣',name:'灵丝长裙',wear_state:'worn',design:{fact:'light white silk with silver embroidered edges'}}]};
+window.__AVS_V4_BRIDGE__={fullInspector:async id=>({characters:[{character_id:'woman-1',name:'月婵',active:true}],
+    selected:id?structuredClone(profile):undefined,runtime:{last_processed_message_id:1,active_head:'fixture-head'}}),
+    historyIndex:async()=>[{message_id:1,current:true,node_key:'fixture-head'}],historyDetail:async()=>({characters:[{id:'woman-1',...profile}]})};
+for(const kind of ['vision','other'])sessionStorage.setItem(studioId+'|'+kind+'|https://fixture.test/v1','fixture-only-key');
+function renderChat(){document.querySelector('#chat').innerHTML=ctx.chat.map((message,index)=>'<article class="mes" mesid="'+index+'"><div class="mes_text"></div></article>').join('');ctx.chat.forEach((message,index)=>ctx.updateMessageBlock(index,message));}
+renderChat();
+const originalFetch=window.fetch.bind(window);
+function scene(quote){return {sourceQuote:quote,base:'quiet palace room beside an open window',negative:'extra cups',shot:{framing:'full body',camera:'eye level',layout:'one woman beside the window',focus:'her face and silver earrings',lighting:'soft morning window light'},characters:[{id:'p1',positive:'adult woman, long black hair, violet eyes',outfit:'white silk gown, silver earrings, pale lavender high heels',pose:'standing by a window',expression:'calm',side:'center',depth:'midground'}],interactions:[]};}
+window.fetch=async(input,init={})=>{
+    const url=new URL(typeof input==='string'?input:input.url,location.href),path=url.pathname;
+    if(url.hostname==='fixture.test'){
+        const body=init.body instanceof FormData?Object.fromEntries(init.body.entries()):typeof init.body==='string'?JSON.parse(init.body):{};
+        requests.push({url:url.href,body,method:init.method??'GET'});
+        if(path.endsWith('/models'))return Response.json({data:[{id:'fixture-planner'},{id:'gpt-image-2'}]});
+        if(path.endsWith('/chat/completions')){
+            const messages=body.messages??[],system=messages.map(message=>message.content).join('\n');let data={};
+            try{data=JSON.parse(messages.at(-1).content);}catch{}
+            const lines=(data.selectedReply??story).split('\n').filter(Boolean);
+            const result=data.requestedComic?{title:'晨窗清茶',panels:Array.from({length:data.requestedComic.panelCount},(_,i)=>({scene:scene(lines[Math.min(i,lines.length-1)]),letters:[]}))}:
+                system.includes('standalone full-body character poster')?{appearance:'adult woman, long black hair, violet eyes',outfit:'white silk gown, silver earrings, lavender high heels',pose:'composed standing pose',background:'pale teal background'}:
+                system.includes('transferable techniques')?{line:'fine tinted lines',color:'soft cobalt and ivory',light:'warm reflected light',rendering:'smooth hand painted shading',composition:'clear silhouette'}:
+                scene(lines[0]);
+            return Response.json({choices:[{message:{content:JSON.stringify(result)}}]});
+        }
+        if(path.includes('/images/'))return Response.json({data:[{b64_json:image64}]});
+        if(path.endsWith('/system_stats'))return Response.json({system:{comfyui_version:'fixture'},devices:[]});
+        if(path.endsWith('/object_info'))return Response.json({});
+        return Response.json({error:'Unknown fixture endpoint '+path},{status:400});
+    }
+    if(path==='/api/images/upload'){
+        const data=JSON.parse(init.body);requests.push({url:path,body:{...data,image:'[fixture pixels]'}});
+        return Response.json({path:'user/images/AVS/'+data.filename+'.'+data.format});
+    }
+    if(path==='/api/chats/get'||path==='/api/chats/group/get'){
+        requests.push({url:path,body:JSON.parse(init.body)});return Response.json([{chat_metadata:{}},...window.fixtureSavedChat]);
+    }
+    return originalFetch(input,init);
+};
+try{
+    const studio=installStudio(window,window,'extension');
+    window.smoke={ctx,requests,image64,studio,renderChat,async emit(name,...args){return ctx.eventSource.emit(name,...args);},
+        fields:()=>[...document.querySelectorAll('[data-field]')].map(node=>node.dataset.field)};
+    const result=studio.open();window.smoke.openResult=result;
+    document.querySelector('#fixture-log').textContent=JSON.stringify(result);
+    if(!result.ok)throw Error(result.error);
+    window.smoke.ready=true;
+}catch(error){window.smokeError=error.stack;document.querySelector('#fixture-log').textContent=error.stack;throw error;}
+</script></html>

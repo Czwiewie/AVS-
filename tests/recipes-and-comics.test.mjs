@@ -55,6 +55,7 @@ globalThis.fetch = async (url,options) => {
     assert.equal(url,'https://vision.test/v1/chat/completions');
     const messages=JSON.parse(options.body).messages;
     assert.match(messages[0].content,/Simplified Chinese/);
+    assert.match(messages[0].content,/contemporary Azur Lane female character splash art/);
     assert.match(messages[0].content,/Keep dialogue, captions, sound effects/);
     const input=JSON.parse(messages[1].content);
     assert.equal(input.selectedReply,source.visualText);
@@ -72,7 +73,8 @@ for (const connection of [nai,gpt,gemini,grok]) {
     assert.equal(panel.draw.count,1);
     assert.equal(panel.draw.seed,901);
     assert.doesNotMatch(request.prompt,/叮铃/);
-    assert.match(request.prompt,/Azur Lane/i);
+    assert.match(request.prompt,connection.imageProtocol==='nai' ? /^2d anime illustration, azur lane style/ :
+        /^.*visual standard of contemporary Azur Lane female character splash art/);
 }
 console.log('PASS one storyboard request, chronology, simplified lettering and separate four-route panel payloads');
 
@@ -172,6 +174,7 @@ const field=name=>{
 field('comicLayout').value='story';
 field('comicPages').value='1';
 let shownSource=source, stillValid=true, current, busy=false, failSecond=true, serial=0, draftCalls=0, downloadCount=0, savedWrites=[];
+let retryComic, editTarget;
 const art=new Map(), renderCalls=[], keys=[], scanBatches=[];
 const mockLibrary={
     async getComic(key){keys.push(key);return current?.key===key ? structuredClone(current.value) : undefined;},
@@ -188,12 +191,17 @@ const mockLibrary={
 const view=createComicView({host,field,library:mockLibrary,isActive:()=>true,busy:()=>busy,
     sceneSelection:()=>shownSource,matches:viewSource=>stillValid&&viewSource.key===shownSource.key,
     requestPlan:async ()=>{draftCalls++;return structuredClone(record);},
-    renderImage:async (_,cell,index)=>{
+    renderImage:async (panel,cell,index)=>{
         renderCalls.push(index); assert(cell.length===4);
         if (index===1 && failSecond) throw Error('simulated 429');
         return {blob:new Blob(['panel '+index],{type:'image/png'}),
-            generation:{model:'gpt-image-2',plan:{base:'actual request '+renderCalls.length}}};
+            generation:{model:'gpt-image-2',requestPlan:panel.scene,plan:{base:'actual request '+renderCalls.length}}};
     },generationOptions:()=>({}),
+    openRevision:target=>{editTarget=target;},
+    recoverPhase:async (_signal,{attempt,retry,valid,label})=>{
+        try { return await attempt(); }
+        catch(error) { retryComic={retry,valid,label}; throw error; }
+    },
     autoScan:()=>true,
     scanArt:async blobs=>{
         scanBatches.push(await Promise.all(blobs.map(blob=>blob.text())));
@@ -219,7 +227,9 @@ await assert.rejects(field('comicGenerate').onclick(),/429/);
 assert.equal(current.value.panels.filter(panel=>panel.imageId).length,1);
 assert.deepEqual(renderCalls,[0,1]);
 failSecond=false;
-await field('comicGenerate').onclick();
+assert.equal(retryComic.label,'按已有分镜重试第 2 格');
+assert(retryComic.valid());
+await retryComic.retry(new AbortController().signal);
 assert.deepEqual(renderCalls,[0,1,1,2]);
 assert.equal(current.value.panels.filter(panel=>panel.imageId).length,3);
 assert.deepEqual(scanBatches,[['panel 0','panel 1','panel 2']]);
@@ -253,6 +263,12 @@ assert.deepEqual(renderCalls,[0,1,1,2,1]);
 field('comicEarlier').onclick();
 await tick();
 assert.equal(current.value.panels[0].id,'panel-2');
+const others=current.value.panels.slice(1).map(panel=>panel.imageId);
+field('comicManualRevision').onclick();
+assert.equal(editTarget.manual,true);
+await editTarget.submit({...editTarget.plan,shot:{...editTarget.plan.shot,lighting:'cool moonlight'}},new AbortController().signal);
+assert.equal(current.value.panels[0].scene.shot.lighting,'cool moonlight');
+assert.deepEqual(current.value.panels.slice(1).map(panel=>panel.imageId),others);
 stillValid=false;
 await assert.rejects(field('comicSingle').onclick(),/原楼层已变更/);
 shownSource={...source,key:'edited-swipe'};

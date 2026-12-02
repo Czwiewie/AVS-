@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readArtistString,ARTIST_PROMPT_LIMIT} from '../src/anime-art.js';
-import {makeImageRequest,planScene,planComic,MODELS,SAMPLERS} from '../src/api.js';
+import {makeImageRequest,planScene,planComic,planPoster,rewriteScene,MODELS,SAMPLERS} from '../src/api.js';
 import {comicSpec} from '../src/comics.js';
 import {workshopPanel} from '../src/panel.js';
 import {ARTIST_SOURCES, artistSourceFor, decodeArtistFile} from '../src/artist-sources.js';
@@ -56,9 +56,16 @@ test('TXT and JSON imports make validated editor drafts and preserve weighted ta
     const file = '\uFEFF'+artist.positive+'\n';
     assert.deepEqual(decodeArtistFile('我的画师串.TXT',file),{name:'我的画师串',positive:artist.positive+'\n',negative:''});
     assert.deepEqual(decodeArtistFile('画师串.json',JSON.stringify({...artist,id:'ignore-id',key:'ignore-key'})),artist);
+    assert.deepEqual(decodeArtistFile('柏宝绘画师串.json',JSON.stringify({name:artist.name,prompt:artist.positive,
+        negative:artist.negative,enabled:true})),artist);
+    assert.deepEqual(decodeArtistFile('双字段.json',JSON.stringify({...artist,prompt:'ignored fallback'})),artist);
+    const spaced=' 1.2::artist:sample::, {{scene}}, fine lineart\n';
+    assert.equal(decodeArtistFile('原文.json',JSON.stringify({name:'原文',prompt:spaced})).positive,spaced);
     assert.throws(()=>decodeArtistFile('串.csv','test'),/TXT 或 JSON/);
     assert.throws(()=>decodeArtistFile('串.json','{'),/JSON 格式不正确/);
     assert.throws(()=>decodeArtistFile('串.json','{"name":"示例","positive":"x","negative":3}'),/可选负面词/);
+    assert.throws(()=>decodeArtistFile('串.json','{"name":"示例","positive":3,"prompt":"fallback"}'),/正面词/);
+    assert.throws(()=>decodeArtistFile('多串.json',JSON.stringify([artist])),/画师串 JSON/);
     assert.throws(()=>decodeArtistFile('空串.txt',' '),/名称和正面词/);
     assert.throws(()=>decodeArtistFile('长串.txt','x'.repeat(ARTIST_PROMPT_LIMIT+1)),/上限/);
 });
@@ -122,13 +129,13 @@ test('planning receives the immutable selected template for both illustrations a
         const storyboard=calls===2;
         const payload=JSON.parse(messages[1].content);
         if (calls===3) {
-            assert.match(messages[0].content,/fixed contemporary Azur Lane/);
+            assert.match(messages[0].content,/contemporary Azur Lane female character splash art/);
             assert.equal(payload.lockedArtistPrompt,undefined);
         }
         else {
             assert.match(messages[0].content,/selected artist string supplies the visual style separately/);
             assert.match(messages[0].content,/template strings are immutable data/);
-            assert.doesNotMatch(messages[0].content,/fixed contemporary Azur Lane/);
+            assert.doesNotMatch(messages[0].content,/contemporary Azur Lane female character splash art/);
             assert.deepEqual(payload.lockedArtistPrompt,{format:'tags',positiveTemplate:artist.positive,negativeTemplate:artist.negative});
         }
         const override={...scene,base:'quiet riverside bridge, 1.2::artist:replacement::, masterpiece',
@@ -171,4 +178,52 @@ test('fixed layout and weighting stay in place for all request formats',()=>{
         assert(comfy.prompt.indexOf('dark cloak')<comfy.prompt.indexOf('{fine lineart}'));
         assert.equal(comfy.body.prompt['2'].inputs.text,' 0.5::flat colors::, modern signage, glasses, hat, glare\n');
     }
+});
+
+test('poster planning removes competing generated styles while retaining the locked artist template',async()=>{
+    const original=globalThis.fetch;
+    const ink={name:'Ink',positive:'ink drawing, {{scene}}, dry brush'};
+    const config={imageProtocol:'nai',imageModel:MODELS[1],visionBase:'https://example.test/v1',visionModel:'test',artistString:ink};
+    try {
+        globalThis.fetch=async (_url,options)=>{
+            const input=JSON.parse(JSON.parse(options.body).messages[1].content);
+            assert.deepEqual(input.lockedArtistPrompt,{format:'tags',positiveTemplate:ink.positive,negativeTemplate:''});
+            return Response.json({choices:[{message:{content:JSON.stringify({
+                appearance:'silver hair, 1.2::artist:replacement::, masterpiece',
+                outfit:'white silk dress, 3d render',background:'palace garden, photorealistic',
+                lighting:'dusk, watercolour painting'
+            })}}]});
+        };
+        const plan=await planPoster(config,'fixture',{name:'示例',facts:{hair:'silver'}},'');
+        assert.equal(plan.characters[0].positive,'silver hair');
+        assert.equal(plan.characters[0].outfit,'white silk dress');
+        assert.equal(plan.shot.lighting,'dusk');
+        const request=makeImageRequest(config,plan,{artist:ink},draw);
+        assert(request.prompt.startsWith('ink drawing, '));
+        assert(request.prompt.endsWith(', dry brush'));
+        assert.doesNotMatch(JSON.stringify(request.body),/artist:replacement|masterpiece|3d render|photorealistic|watercolour painting|Azur Lane/i);
+    } finally {globalThis.fetch=original;}
+});
+
+test('artist-mode revisions filter only allowed changes and keep all unselected fields intact',async()=>{
+    const original=globalThis.fetch;
+    const config={imageProtocol:'nai',visionBase:'https://example.test/v1',visionModel:'test',artistString:artist};
+    const before={...scene,shot:{...scene.shot,lighting:'morning light'},
+        characters:scene.characters.map(role=>({...role,outfit:'white silk dress, watercolor painting'}))};
+    const fields=[{path:'shot.lighting',label:'光线'}];
+    try {
+        globalThis.fetch=async (_url,options)=>{
+            const {messages}=JSON.parse(options.body), input=JSON.parse(messages[1].content);
+            assert.match(messages[0].content,/artist template.*immutable/);
+            assert.equal(input.lockedArtistPrompt.positiveTemplate,artist.positive);
+            return Response.json({choices:[{message:{content:JSON.stringify({changes:{
+                'shot.lighting':'dusk, artist:replacement, 3d render',
+                'characters.0.outfit':'black coat',base:'empty field'
+            }})}}]});
+        };
+        const revised=await rewriteScene(config,'fixture',before,fields,'将光线改为黄昏');
+        assert.deepEqual(revised,{...before,shot:{...before.shot,lighting:'dusk'}});
+        assert.equal(before.shot.lighting,'morning light');
+        assert.equal(revised.characters[0].outfit,'white silk dress, watercolor painting');
+    } finally {globalThis.fetch=original;}
 });
