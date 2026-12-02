@@ -4,6 +4,26 @@ import {parsePromptObject} from './planning.js';
 const shortText = (value, limit) => typeof value === 'string' ? value.trim().slice(0,limit) : '';
 const asList = value => Array.isArray(value) ? value : [];
 
+export const FANDOM_WORK_TYPES = {screen:'影视作品',comic:'漫画作品',game:'游戏作品',novel:'小说作品'};
+
+const titleKey = value => aliasKey(value).replace(/^[《〈「『]+|[》〉」』]+$/g,'').trim();
+
+export function configuredFandomWorks(config) {
+    if (config !== true && config?.enabled !== true) return {works:[]};
+    const types = Object.keys(FANDOM_WORK_TYPES).filter(type=>config.works?.[type]?.selected);
+    if (!types.length) return {works:[],issue:'请选择同人作品类型。'};
+    const works = [];
+    for (const type of types) {
+        const entry = config.works[type], title = shortText(entry.title,100);
+        if (!titleKey(title)) return {works:[],issue:'请填写'+FANDOM_WORK_TYPES[type]+'的作品名称。'};
+        let url;
+        try { url = publicSource(shortText(entry.url,500)); }
+        catch { return {works:[],issue:FANDOM_WORK_TYPES[type]+'链接须为有效的网页地址，或留空。'}; }
+        works.push({type,title,url,characters:shortText(entry.characters,400)});
+    }
+    return {works};
+}
+
 export function fandomCardKey(context) {
     if (context.groupId) return 'group:' + context.groupId;
     const card = context.characters?.[context.characterId];
@@ -75,7 +95,7 @@ export function adaptedDrawingCard(canon) {
     return /性转|性轉|男转女|女转男|男[变變]女|女[变變]男|gender[\s-]*swap/i.test(context);
 }
 
-export function fandomResponse(data, visible, canon) {
+export function fandomResponse(data, visible, canon, works) {
     const output = asList(data?.output);
     if (!output.some(item=>item.type==='web_search_call' && item.status==='completed')) return [];
     const messages = output.filter(item=>item.type==='message').flatMap(item=>asList(item.content))
@@ -89,49 +109,58 @@ export function fandomResponse(data, visible, canon) {
             return result;
         });
     } catch { return []; }
-    const observed = new Set();
     const setting = [visible,...canon.lore,...canon.cards.flatMap(card=>[card.description,card.scenario,card.notes,...card.tags])];
-    return asList(models?.characters).slice(0,8).flatMap(row=>{
+    const matches = asList(models?.characters).slice(0,8).flatMap(row=>{
         const {compatible,originalGender} = row ?? {};
         const name=shortText(row?.name,80), work=shortText(row?.work,100), quote=shortText(row?.quote,120);
         const sceneName=shortText(row?.sceneName,80);
         if (compatible!==true || !name || !work || !quote || !visible.includes(quote) || !sceneName || !quote.includes(sceneName)) return [];
+        const configured = Number.isInteger(row.workIndex) && works[row.workIndex-1];
+        const workLabel = shortText(row.workLabel,100);
+        if (!configured || ![work,workLabel].some(title=>titleKey(title)===titleKey(configured.title))) return [];
         const workEvidence = shortText(row.workEvidence,150);
-        if (workEvidence.length<2 || !setting.some(text=>text.includes(workEvidence))) return [];
+        if (workEvidence!==configured.title && (workEvidence.length<2 || !setting.some(text=>text.includes(workEvidence)))) return [];
         let source;
         try { source=publicSource(row.source); } catch { return []; }
         if (!source || !citations.has(row.source)) return [];
         const card = canon.cards.find(item=>aliasKey(item.name)===aliasKey(sceneName));
         const currentGender = card && cardGender(card.description+'\n'+card.scenario+'\n'+card.notes);
         if (currentGender && originalGender!==currentGender) return [];
-        if (observed.has(aliasKey(sceneName))) return [];
-        observed.add(aliasKey(sceneName));
         const aliases = asList(row.aliases).map(alias=>shortText(alias,80)).filter(Boolean).slice(0,8);
-        return [{sceneName,identity:{type:'fan',name,work,workLabel:shortText(row.workLabel,100),
+        return [{sceneName,identity:{type:'fan',name,work,workLabel:configured.title,workType:configured.type,
             aliases:[...new Set([sceneName,...aliases])],romanName:shortText(row.romanName,80),
             features:shortText(row.features,460),source}}];
     });
+    return matches.filter(match=>{
+        const sameName = matches.filter(row=>aliasKey(row.sceneName)===aliasKey(match.sceneName));
+        const {work,workType,name} = match.identity;
+        return sameName[0]===match && sameName.every(({identity})=>identity.workType===workType &&
+            titleKey(identity.work)===titleKey(work) && aliasKey(identity.name)===aliasKey(name));
+    });
 }
 
-export function mergeFandomLooks(looks, discovered, bindings) {
+export function mergeFandomLooks(looks, discovered) {
     const people = [...looks];
     for (const [index, row] of discovered.entries()) {
         const ids=matchingCharacters(people,row.sceneName);
         if (ids.length>1) continue;
         const existing=people.find(person=>person.id===ids[0]);
-        if (existing?.identity || existing && bindings[existing.id]?.type==='original') continue;
+        if (existing?.identity) continue;
         if (existing) people[people.indexOf(existing)]={...existing,identity:row.identity};
         else people.push({id:'fandom-'+(index+1),name:row.sceneName,facts:{},items:[],identity:row.identity});
     }
     return people;
 }
 
-export function withoutFandom(plan) {
+export function scopeFandom(plan, works = []) {
     const roles=plan.characters.map(role=>{
+        const titles = [role.identity?.work,role.identity?.workLabel,role.drawIdentity?.work].map(titleKey);
+        const type = role.identity?.workType;
+        if (works.some(work=>(!type || work.type===type) && titles.includes(titleKey(work.title)))) return role;
         if (role.label && !role.drawIdentity && !role.identityBase) {
             throw Error('旧草稿含已合并的原作提示词。请从原文重新提取画面。');
         }
-        const {drawIdentity,identity,imageToken,appearanceChanged,identityBase,fandomSource,label,...rest} = role;
+        const {drawIdentity,identity,imageToken,useReferenceImage,appearanceChanged,identityBase,fandomSource,label,...rest} = role;
         const prefix = identityBase?.prefixed && identityBase.original ?
             identityBase.prefixed.slice(0,identityBase.prefixed.length-identityBase.original.length) : '';
         const positive = prefix && rest.positive.startsWith(prefix) ? rest.positive.slice(prefix.length) : rest.positive;

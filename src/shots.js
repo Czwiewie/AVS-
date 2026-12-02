@@ -2,6 +2,7 @@ import {identityCaption} from './identity.js';
 
 export const SHOT_FIELDS = {framing:'景别', camera:'视角与机位', layout:'构图', focus:'视觉焦点', lighting:'光线'};
 export const SHOT_ROLE_FIELDS = {outfit:'这一幕的穿搭', pose:'动作与姿势', expression:'表情', gaze:'视线'};
+export const SHOT_ROLE_LIMITS = {outfit:1600,pose:280,expression:280,gaze:280};
 export const SHOT_ACTION_FIELDS = {action:'发起者动作', response:'接收者动作', object:'互动道具', contact:'接触点与道具位置'};
 export const SHOT_SIDES = {auto:'自动', left:'左', center:'中', right:'右'};
 export const SHOT_DEPTHS = {auto:'自动', foreground:'前景', midground:'中景', background:'后景'};
@@ -9,6 +10,14 @@ export const SHOT_DEPTHS = {auto:'自动', foreground:'前景', midground:'中�
 const shotText = (value, max = 280) => typeof value === 'string' ? value.trim().replace(/\s+/g,' ').slice(0,max) : '';
 const shotFields = (value, fields) => Object.fromEntries(Object.keys(fields).map(key => [key,shotText(value?.[key])]));
 const shotOption = (value, choices) => Object.hasOwn(choices,value) ? value : 'auto';
+const roleFields = (role,index) => Object.fromEntries(Object.keys(SHOT_ROLE_FIELDS).map(key => {
+    const limit = SHOT_ROLE_LIMITS[key];
+    const text = shotText(role?.[key],limit+1);
+    if (key==='outfit' && text.length>limit) {
+        throw Error('第 ' + (index+1) + ' 个人物的穿搭描述超过 ' + limit + ' 字符。请精简为短摘要，保留服饰、配饰、鞋履及材质要点后重试。');
+    }
+    return [key,key==='outfit' ? text : text.slice(0,limit)];
+}));
 
 export function normalizeShot(plan, characters) {
     if (!plan.shot) return {};
@@ -20,7 +29,7 @@ export function normalizeShot(plan, characters) {
         const id = shotText(input.id,16);
         if (!/^p[1-9][0-9]?$/.test(id) || ids.has(id)) throw Error('人物 ' + (index+1) + ' 的镜头编号缺失或重复。');
         ids.add(id);
-        Object.assign(role,{id},shotFields(input,SHOT_ROLE_FIELDS),{
+        Object.assign(role,{id},roleFields(input,index),{
             side:shotOption(input.side,SHOT_SIDES),depth:shotOption(input.depth,SHOT_DEPTHS)
         });
     }

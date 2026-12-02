@@ -33,6 +33,16 @@ export function comicSourceKey(source) {
     return JSON.stringify([source.key,source.passage?.start ?? null,source.passage?.end ?? null,source.text]);
 }
 
+export function comicPageAsset(record,page,id=record.historyId) {
+    const {layout,cells}=comicSpec(record.layout,record.pages);
+    const first=page*cells.length;
+    const content=JSON.stringify([layout,record.panels.slice(first,first+cells.length)
+        .map(panel=>[panel.imageId,panel.letters,panel.letterAreas])]);
+    let hash=0x811c9dc5;
+    for (let i=0;i<content.length;i++) hash=Math.imul(hash^content.charCodeAt(i),0x01000193);
+    return 'comic:'+id+':'+page+':'+(hash>>>0).toString(16);
+}
+
 export function comicLettering(raw) {
     if (!Array.isArray(raw) || raw.length > COMIC_MAX_TEXTS) throw Error('一格最多有四条文字。');
     return raw.map(entry => {
@@ -167,4 +177,16 @@ export async function drawComicPage(host,canvas,spec,page,panels,loadImage,stric
             paintComicLetters(ctx,comicMarginLetters(ctx,frame,letters).rows);
         }
     });
+}
+
+export async function comicPageBlob(host,spec,page,panels,loadImage,strict=false) {
+    const canvas=host.document.createElement('canvas');
+    await drawComicPage(host,canvas,spec,page,panels,async id=>{
+        const blob=await loadImage(id);
+        if (!blob) throw Error('无法读取已生成的漫画画格，请重新打开作品或重画该格。');
+        return blob;
+    },strict);
+    const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+    if (!blob) throw Error('浏览器未能合成漫画页 PNG。');
+    return blob;
 }

@@ -63,8 +63,13 @@
 #avs-illustration-studio h2 { font-size: 1.25rem; letter-spacing: .025em; }
 #avs-illustration-studio h3 { font-size: 1rem; }
 #avs-illustration-studio h4 { font-size: .96rem; }
+#avs-illustration-studio [data-field="comfyCheckStatus"] { white-space: pre-line; }
+#avs-illustration-studio .studio-artist-fragment {
+    white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 8px;
+    font-size: .85rem; background: #edf7ff; border-radius: 8px;
+}
 #avs-illustration-studio .studio-nav {
-    display: grid; grid-template-columns: repeat(3,minmax(0,1fr)) minmax(0,1.5fr) minmax(0,1fr) minmax(0,1.5fr) minmax(0,1fr); padding: 6px 8px; gap: 2px;
+    display: grid; grid-template-columns: repeat(2,minmax(0,1fr)) minmax(0,1.5fr) repeat(2,minmax(0,1fr)) minmax(0,1.5fr) minmax(0,1fr); padding: 6px 8px; gap: 2px;
     background: #fff; border-bottom: 1px solid var(--academy-edge);
 }
 #avs-illustration-studio .studio-nav button[data-tab] { background: transparent; border-color: transparent; padding-inline: 2px; white-space: nowrap; font-size: clamp(.76rem, 3.55vw, .88rem); }
@@ -643,15 +648,6 @@ dialog.avs-q-modal :is(.q-actions,.t-actions) {
 .avs-academy-picker .avs-picker-rows [aria-pressed=true] {
     --academy-button-fill: var(--academy-selected);
     --academy-button-edge: var(--academy-highlight);
-}
-
-#avs-illustration-studio .studio-identity-image {
-    display: block;
-    max-width: 100%;
-    max-height: 240px;
-    width: auto;
-    object-fit: contain;
-    justify-self: center;
 }
 
 #avs-illustration-studio .studio-passage-list {

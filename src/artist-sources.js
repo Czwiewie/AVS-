@@ -40,9 +40,12 @@ export function decodeArtistFile(filename,content) {
     let value;
     try { value = JSON.parse(raw); }
     catch { throw Error('画师串 JSON 格式不正确。'); }
-    if (!value || typeof value.name!=='string' || typeof value.positive!=='string' ||
+    if (value && typeof value==='object' && !Array.isArray(value) && !Object.hasOwn(value,'positive')) {
+        value = {...value,positive:value.prompt};
+    }
+    if (!value || Array.isArray(value) || typeof value.name!=='string' || typeof value.positive!=='string' ||
         (Object.hasOwn(value,'negative') && typeof value.negative!=='string')) {
-        throw Error('画师串 JSON 须包含名称、正面词及可选负面词，请查看使用说明中的文件示例。');
+        throw Error('画师串 JSON 须包含名称 name、正面词 positive（或 prompt）及可选负面词 negative，请查看使用说明中的文件示例。');
     }
     return readArtistString(value);
 }

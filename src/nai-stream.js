@@ -1,6 +1,17 @@
 /* Adapted from AVS R2.10's NovelAI MessagePack decoder. */
 const NAI_FRAME_LIMIT = 64 * 1024 * 1024;
 
+function missingFinal() {
+    throw Error('NovelAI 图像流缺少最终帧，未保存预览图。');
+}
+
+function finalImage(event, readError, name = '') {
+    if (event?.error || event?.event_type === 'error' || name === 'error') throw readError(event?.error || event);
+    if ((event?.event_type || name) !== 'final') return;
+    if (!event?.image) throw Error('NovelAI 最终帧的图片字段无效。');
+    return {frame:event.image};
+}
+
 function readNaiValue(bytes) {
     let cursor = 0, nodes = 0;
     const view = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
@@ -71,8 +82,7 @@ function readNaiValue(bytes) {
     return value;
 }
 
-export function isNaiStream(bytes, contentType) {
-    if (/msgpack/i.test(contentType)) return true;
+function hasMessagePackPrefix(bytes) {
     // Length-prefixed event map, including relays returning octet-stream.
     if (bytes.length < 5) return false;
     const length = new DataView(bytes.buffer,bytes.byteOffset,4).getUint32(0);
@@ -81,20 +91,128 @@ export function isNaiStream(bytes, contentType) {
     return (marker >= 0x80 && marker <= 0x8f) || marker === 0xde || marker === 0xdf;
 }
 
-export function finalNaiFrame(bytes, readError) {
-    const view = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
-    let cursor = 0, final;
-    while (cursor < bytes.length) {
-        if (bytes.length - cursor < 4) throw Error('NovelAI 图像流未完整结束。');
-        const length = view.getUint32(cursor);
-        if (!length || length > NAI_FRAME_LIMIT) throw Error('NovelAI 图像流帧长度无效。');
-        cursor += 4;
-        if (length > bytes.length - cursor) throw Error('NovelAI 图像流结束前有帧被截断。');
-        const event = readNaiValue(bytes.subarray(cursor,cursor+length));
-        cursor += length;
-        if (event?.error || event?.event_type === 'error') throw readError(event.error || event);
-        if (event?.event_type === 'final' && event.image) final = event.image;
+function messagePackParser(readError) {
+    const header = new Uint8Array(4), view = new DataView(header.buffer);
+    let headerBytes = 0, frameLength = 0, frameBytes = 0, frame;
+    return {
+        push(bytes) {
+            let cursor = 0;
+            while (cursor < bytes.length) {
+                if (!frameLength) {
+                    const count = Math.min(4 - headerBytes,bytes.length - cursor);
+                    header.set(bytes.subarray(cursor,cursor + count),headerBytes);
+                    headerBytes += count;
+                    cursor += count;
+                    if (headerBytes < 4) break;
+                    frameLength = view.getUint32(0);
+                    if (!frameLength || frameLength > NAI_FRAME_LIMIT) throw Error('NovelAI 图像流帧长度无效。');
+                    headerBytes = 0;
+                }
+                const count = Math.min(frameLength - frameBytes,bytes.length - cursor);
+                const part = bytes.subarray(cursor,cursor + count);
+                cursor += count;
+                if (!frameBytes && count === frameLength) frame = part;
+                else if (count) {
+                    if (!frame || frameBytes + count > frame.length) {
+                        const size = Math.min(frameLength,Math.max(4096,frameBytes + count,(frame?.length || 0) * 2));
+                        const expanded = new Uint8Array(size);
+                        if (frame) expanded.set(frame.subarray(0,frameBytes));
+                        frame = expanded;
+                    }
+                    frame.set(part,frameBytes);
+                }
+                frameBytes += count;
+                if (frameBytes < frameLength) continue;
+                const image = finalImage(readNaiValue(frame),readError);
+                frame = undefined;
+                frameLength = frameBytes = 0;
+                if (image) return image;
+            }
+        },
+        finish() {
+            if (headerBytes || frameLength) throw Error('NovelAI 图像流结束前有帧被截断。');
+            return missingFinal();
+        }
+    };
+}
+
+function eventStreamParser(readError) {
+    const decoder = new TextDecoder();
+    let name = '', data = [], lineParts = [], lineBatch = [], skipLF = false;
+    function append(text) {
+        if (!text) return;
+        lineBatch.push(text);
+        if (lineBatch.length === 1024) {
+            lineParts.push(lineBatch.join(''));
+            lineBatch = [];
+        }
     }
-    if (!final) throw Error('NovelAI 图像流缺少最终帧，未保存预览图。');
-    return final;
+    function line(text) {
+        if (text.startsWith('event:')) name = text.slice(6).trim();
+        if (text.startsWith('data:')) {
+            if (data.length === 8192) throw Error('NovelAI SSE 图像流事件行数过多。');
+            data.push(text.slice(5).replace(/^ /,''));
+        }
+        if (text) return;
+        const value = data.join('\n'), kind = name;
+        data = [];
+        name = '';
+        if (!value || value === '[DONE]') return;
+        let event;
+        try { event = JSON.parse(value); }
+        catch { throw kind === 'error' ? readError(value) : Error('NovelAI SSE 图像流返回了无效的 JSON 事件。'); }
+        return finalImage(event,readError,kind);
+    }
+    function consume(text) {
+        if (!text) return;
+        const start = skipLF && text[0] === '\n' ? 1 : 0;
+        let cursor = start;
+        skipLF = false;
+        for (const match of text.slice(start).matchAll(/\r\n|[\r\n]/g)) {
+            const position = start + match.index;
+            append(text.slice(cursor,position));
+            if (lineBatch.length) lineParts.push(lineBatch.join(''));
+            const image = line(lineParts.join(''));
+            lineParts = [];
+            lineBatch = [];
+            if (image) return image;
+            cursor = position + match[0].length;
+            skipLF = match[0] === '\r' && cursor === text.length;
+        }
+        append(text.slice(cursor));
+    }
+    return {
+        push:bytes => consume(decoder.decode(bytes,{stream:true})),
+        finish() {
+            return consume(decoder.decode()) ?? missingFinal();
+        }
+    };
+}
+
+export function naiStreamParser(contentType, readError) {
+    let stream = /msgpack/i.test(contentType) ? messagePackParser(readError) :
+        /^text\/event-stream(?:\s*;|$)/i.test(contentType) ? eventStreamParser(readError) : undefined;
+    const prefix = new Uint8Array(5);
+    let prefixBytes = 0;
+    return {
+        get streaming() { return !!stream; },
+        push(bytes) {
+            if (stream) return stream.push(bytes);
+            if (prefixBytes === prefix.length) return;
+            const count = Math.min(prefix.length - prefixBytes,bytes.length);
+            prefix.set(bytes.subarray(0,count),prefixBytes);
+            prefixBytes += count;
+            if (prefixBytes === prefix.length && hasMessagePackPrefix(prefix)) {
+                stream = messagePackParser(readError);
+                return stream.push(prefix) ?? stream.push(bytes.subarray(count));
+            }
+        },
+        finish() { return stream?.finish(); }
+    };
+}
+
+export function finalNaiFrame(bytes, contentType, readError) {
+    const parser = naiStreamParser(contentType,readError);
+    const result = parser.push(bytes);
+    if (parser.streaming) return result ?? parser.finish();
 }

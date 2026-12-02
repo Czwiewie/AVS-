@@ -22,7 +22,7 @@ export function publicSource(value) {
     if (!value) return '';
     let url;
     try { url = new URL(value); } catch { /* The input still needs to be corrected. */ }
-    if (url?.protocol !== 'https:' || url.username || url.password) throw Error('原作来源须为有效的 HTTPS 链接。');
+    if (!['http:','https:'].includes(url?.protocol) || url.username || url.password) throw Error('原作来源须为有效的网页链接。');
     return url.href;
 }
 

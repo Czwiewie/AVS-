@@ -1,9 +1,10 @@
 import {drawOptions, MODELS, knownNaiModel} from './api.js';
 import {nativeImageOptions, NATIVE_IMAGE_PROVIDERS} from './image-providers.js';
 import {NAI_REFERENCE_DEFAULTS} from './nai-reference.js';
+import {validateReferenceSettings} from './style-profiles.js';
 
 export const RECIPE_ROUTES = {'nai-official':'NovelAI 官方', 'nai-compatible':'NovelAI 兼容',
-    openai:'OpenAI 兼容', gemini:'Gemini Nano Banana', grok:'Grok Imagine'};
+    openai:'OpenAI 兼容', gemini:'Gemini Nano Banana', grok:'Grok Imagine',seedream:'Seedream',qwen:'Qwen-Image',minimax:'MiniMax'};
 
 export function recipeRoute(connection) {
     return connection.imageProtocol === 'nai' ? 'nai-' + (connection.imageProvider === 'official' ? 'official' : 'compatible') : connection.imageProtocol;
@@ -34,26 +35,43 @@ export function readRecipe(raw) {
                 strength45:clampRecipeOption(precise.strength45,NAI_REFERENCE_DEFAULTS.strength45,1) || NAI_REFERENCE_DEFAULTS.strength45,
                 fidelity45:clampRecipeOption(precise.fidelity45,NAI_REFERENCE_DEFAULTS.fidelity45,1),
                 strength5:clampRecipeOption(precise.strength5,NAI_REFERENCE_DEFAULTS.strength5,5) || NAI_REFERENCE_DEFAULTS.strength5}};
+        
     } else if (Object.hasOwn(NATIVE_IMAGE_PROVIDERS,route)) {
-        if (!Object.hasOwn(NATIVE_IMAGE_PROVIDERS[route].models,model)) throw Error('配方模型与原生线路不匹配。');
+        if (!NATIVE_IMAGE_PROVIDERS[route].customModels && !Object.hasOwn(NATIVE_IMAGE_PROVIDERS[route].models,model)) throw Error('配方模型与原生线路不匹配。');
         const {aspects,resolutions,qualities} = nativeImageOptions(route,model);
         if (!aspects.includes(value.aspect) || !resolutions.includes(value.resolution)) throw Error('配方画幅或分辨率不适用于该模型。');
         config = {aspect:value.aspect,resolution:value.resolution};
+        if(route==='gemini') {
+            if(value.transport!==undefined && !['interactions','generateContent'].includes(value.transport))throw Error('配方的 Gemini 图片接口无效。');
+            config.transport=value.transport ?? 'interactions';
+        }
         if (qualities.length) config.quality = qualities.includes(value.quality) ? value.quality : 'auto';
+        if (route==='seedream' || route==='minimax') {
+            const watermark=value.watermark ?? 'default';
+            if (!['default','on','off'].includes(watermark)) throw Error('配方的 '+(route==='minimax'?'MiniMax':'Seedream')+' 水印设置无效。');
+            config.watermark=watermark;
+        }
     } else {
         if (!recipeImageSizes.includes(value.size)) throw Error('配方画幅不受当前兼容线路支持。');
         config = {size:value.size,reply:value.reply === 'b64_json' ? 'b64_json' : 'default'};
     }
+    if (value.referenceSettings!==undefined) config.referenceSettings=validateReferenceSettings(value.referenceSettings);
     return {name,route,model,config,style};
 }
 
 export function snapshotRecipe(name,connection,draw,style) {
     const route = recipeRoute(connection);
     const p = connection.imageProtocol;
-    const config = p === 'nai' ? {format:connection.naiModel,draw,precise:connection.naiReference}
-        : {aspect:connection[p+'Aspect'], resolution:connection[p+'Resolution'], quality:connection.grokQuality,
-            size:connection.otherSize, reply:connection.otherReply};
-    return readRecipe({name,route,model:connection.imageModel,config,style});
+    const config = p === 'nai' ? {format:connection.naiModel,draw,precise:connection.naiReference,
+        ...(connection.referenceSettings!==undefined?{referenceSettings:connection.referenceSettings}:{})}
+        : {aspect:connection[p+'Aspect'], resolution:connection[p+'Resolution'], quality:connection.grokQuality,watermark:connection[p+'Watermark'],
+            size:connection.otherSize, reply:connection.otherReply,transport:connection.geminiTransport,
+            ...(connection.referenceSettings!==undefined?{referenceSettings:connection.referenceSettings}:{})};
+    // An expert recipe changes parameters. Reference images and locked artist
+    // prompts stay selected independently; reducing them to color/light would
+    // replace their source with an unrelated accent when applying the recipe.
+    const accent=style?.reference || style?.artist ? undefined : style;
+    return readRecipe({name,route,model:connection.imageModel,config,style:accent});
 }
 
 export function decodeRecipeFile(input) {

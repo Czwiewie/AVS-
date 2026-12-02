@@ -1,3 +1,44 @@
+function decodedSource(row,kind) {
+    if (typeof row?.scope==='string') {
+        try { const scope=JSON.parse(row.scope);if(Array.isArray(scope)&&scope.length===3)return scope; } catch {}
+    }
+    if (typeof row?.poster?.scope==='string') {
+        try { return JSON.parse(row.poster.scope); } catch {}
+    }
+    try {
+        const source=kind==='comic' ? JSON.parse(row.sourceKey)[0] : row.source;
+        const parsed=JSON.parse(source);
+        if(Array.isArray(parsed)&&parsed.length>=5)return parsed.slice(0,3);
+    } catch {}
+    return null;
+}
+
+export function historyMetadata(row,kind='image') {
+    const record=kind==='comic'?row?.record:row;
+    const scope=decodedSource(row,kind) ?? decodedSource(record,kind);
+    return {id:row?.id,kind,scope:scope?JSON.stringify(scope):'',cardScope:scope?JSON.stringify(scope.slice(0,2)):'',
+        cardKey:row?.cardKey || record?.cardKey || '',date:row?.date ?? record?.historyAt ?? 0,
+        title:String(row?.title || record?.title || row?.poster?.name || ''),
+        styleName:row?.styleName || record?.generationBaseline?.requestStyle?.name ||
+            record?.panels?.find(panel=>panel.generation?.styleName)?.generation?.styleName || '',
+        favorite:!!(row?.favorite || record?.favorite),inserted:!!(row?.inserted || record?.inserted),
+        managed:row?.retentionManaged===true || record?.retentionManaged===true};
+}
+
+export function historyMatches(row,kind,filter={}) {
+    const metadata=historyMetadata(row,kind);
+    if (filter.scope && metadata.scope!==filter.scope) return false;
+    if (filter.cardKey && metadata.cardKey) { if(metadata.cardKey!==filter.cardKey)return false; }
+    else if(filter.cardScope) { if(metadata.cardScope!==filter.cardScope)return false; }
+    else if(filter.cardKey) return false;
+    if (filter.favorite && !metadata.favorite) return false;
+    if (filter.styleName && metadata.styleName!==filter.styleName) return false;
+    if (filter.from!=null && metadata.date<Number(filter.from)) return false;
+    if (filter.to!=null && metadata.date>Number(filter.to)) return false;
+    const query=String(filter.query || '').trim().toLocaleLowerCase();
+    return !query || [metadata.title,metadata.styleName,row?.model,kind==='comic'?row?.record?.title:''].some(value=>String(value || '').toLocaleLowerCase().includes(query));
+}
+
 export function pictureLibrary(host, name) {
     const imageIds = comic => new Set((comic?.panels ?? []).flatMap(panel => [panel.imageId,panel.previousImageId]).filter(Boolean));
     const currentImages = comic => comic?.panels?.some(panel=>panel.imageId);
@@ -62,9 +103,10 @@ export function pictureLibrary(host, name) {
         return new Promise((resolve, reject) => {
             const transaction = db.transaction(store, mode);
             let result;
-            handle(transaction.objectStore(store), value => { result = value; });
             transaction.oncomplete = () => resolve(result);
             transaction.onabort = () => reject(transaction.error ?? Error('本机图库操作失败。'));
+            try {handle(transaction.objectStore(store), value => { result = value; });}
+            catch(error){try{transaction.abort();}catch{}reject(error);}
         });
     }
     const getRecord = (storeName,key) => operation(storeName,'readonly',(store,result) => {
@@ -87,7 +129,7 @@ export function pictureLibrary(host, name) {
                     transaction.abort();
                     return;
                 }
-                next = {...record,revision:revision+1,historyId:record.historyId ?? current?.historyId ?? 'legacy:'+key,
+                next = {...record,retentionManaged:record.retentionManaged ?? (current?.historyId===record.historyId?current?.retentionManaged===true:true),revision:revision+1,historyId:record.historyId ?? current?.historyId ?? 'legacy:'+key,
                     historyAt:Date.now()};
                 const keep = imageIds(next);
                 // A new storyboard starts a new work. Earlier work retains its original images.
@@ -136,23 +178,72 @@ export function pictureLibrary(host, name) {
         });
     }
     const clearArt = ({imageId,previousImageId,letterAreas,previousLetterAreas,generation,previousGeneration,...panel}) => panel;
+    const scanStore=(storeName)=>operation(storeName,'readonly',(store,result)=>{
+        const rows=[],request=store.openCursor();
+        request.onsuccess=()=>{const cursor=request.result;if(!cursor)return result(rows);rows.push({key:cursor.primaryKey,value:cursor.value});cursor.continue();};
+    });
+    function updateGallery(id,changes) {
+        return operation('gallery','readwrite',store=>{
+            const request=store.get(id);request.onsuccess=()=>{if(request.result)store.put({...request.result,...changes});};
+        });
+    }
+    async function cleanupHistory({before,kind='all',protectedAssets=[]}={}) {
+        if (!Number.isFinite(Number(before)) || Number(before)<=0) throw Error('请选择有效的清理时间。');
+        if (!['all','image','comic'].includes(kind)) throw Error('请选择有效的图库。');
+        const protectedSet=new Set(protectedAssets);
+        const safe=(row,type)=>{
+            const m=historyMetadata(row,type),prefix=type==='image'?'image:':'comic:';
+            return m.managed && m.date>0 && m.date<Number(before) && !m.favorite && !m.inserted &&
+                ![...protectedSet].some(value=>value===prefix+m.id || value.startsWith(prefix+m.id+':'));
+        };
+        const db=await openDatabase();
+        return new Promise((resolve,reject)=>{
+            const tx=db.transaction(['gallery','comicHistory','comics','comicArt'],'readwrite');
+            const stores=Object.fromEntries(['gallery','comicHistory','comics','comicArt'].map(key=>[key,tx.objectStore(key)]));
+            const rows={},report={images:0,comics:0,bytes:0};let remaining=3;
+            for(const name of ['gallery','comicHistory','comics']){
+                rows[name]=[];const request=stores[name].openCursor();
+                request.onsuccess=()=>{
+                    const cursor=request.result;
+                    if(cursor){rows[name].push({key:cursor.primaryKey,value:cursor.value});cursor.continue();return;}
+                    if(--remaining) return;
+                    const removed=new Set();
+                    if(kind!=='comic') for(const {key,value} of rows.gallery) if(safe(value,'image')){
+                        stores.gallery.delete(key);report.images++;report.bytes+=value.blob?.size || 0;
+                    }
+                    if(kind!=='image') for(const {key,value} of rows.comicHistory) if(safe(value,'comic')){
+                        stores.comicHistory.delete(key);removed.add(value.id);report.comics++;
+                    }
+                    const keep=new Set(),candidates=new Set();
+                    for(const {value} of rows.comicHistory){
+                        for(const id of imageIds(value.record))(removed.has(value.id)?candidates:keep).add(id);
+                    }
+                    for(const {key,value} of rows.comics){
+                        if(removed.has(value.historyId)) stores.comics.put({...value,revision:(value.revision??0)+1,panels:value.panels.map(clearArt)},key);
+                        else for(const id of imageIds(value))keep.add(id);
+                    }
+                    for(const id of candidates) if(!keep.has(id)){
+                        const read=stores.comicArt.get(id);read.onsuccess=()=>{report.bytes+=read.result?.size || 0;stores.comicArt.delete(id);};
+                    }
+                };
+            }
+            tx.oncomplete=()=>resolve(report);tx.onabort=()=>reject(tx.error || Error('清理失败，图库未改动。'));
+        });
+    }
     return {
         getComic: key => getRecord('comics',key),
         getComicArt: id => getRecord('comicArt',id),
         commitComic,
-        listHistory(kind,offset=0,limit=24) {
+        listHistory(kind,offset=0,limit=24,filter={}) {
             return operation(kind==='comic'?'comicHistory':'gallery','readonly',(store,result)=>{
                 const rows = [];
-                let skipped = !offset;
+                let skipped = 0;
                 const request = store.index('byDate').openCursor(null,'prev');
                 request.onsuccess = () => {
                     const cursor = request.result;
                     if (!cursor || rows.length>limit) return result({rows:rows.slice(0,limit),more:rows.length>limit});
-                    if (!skipped) {
-                        skipped = true;
-                        cursor.advance(offset);
-                        return;
-                    }
+                    if(!historyMatches(cursor.value,kind,filter)){cursor.continue();return;}
+                    if(skipped<offset){skipped++;cursor.continue();return;}
                     rows.push(cursor.value);
                     cursor.continue();
                 };
@@ -188,7 +279,23 @@ export function pictureLibrary(host, name) {
             return old?.blob && old.text === source.text ? [{...old, index:source.index}] : [];
         },
         add(record) {
-            return operation('gallery', 'readwrite', store => store.put(record));
+            return operation('gallery', 'readwrite', store => store.put({...record,retentionManaged:true}));
+        },
+        getImage: id=>getRecord('gallery',id),
+        setFavorite(kind,id,favorite){return kind==='comic'?editComicHistory(id,record=>({...record,favorite:!!favorite})):updateGallery(id,{favorite:!!favorite});},
+        markInserted(kind,id,inserted=true){return kind==='comic'?editComicHistory(id,record=>({...record,inserted:!!inserted})):updateGallery(id,{inserted:!!inserted});},
+        cleanupHistory,
+        async storageSummary(){
+            const [gallery,comics,art,references]=await Promise.all(['gallery','comicHistory','comicArt','identityImages'].map(scanStore));
+            const bytes=rows=>rows.reduce((n,row)=>n+(row.value.blob?.size ?? row.value.size ?? 0),0);
+            return {images:gallery.length,comics:comics.length,imageBytes:bytes(gallery),comicBytes:bytes(art),referenceBytes:bytes(references),
+                bytes:bytes(gallery)+bytes(art)+bytes(references),favorites:gallery.filter(row=>historyMetadata(row.value).favorite).length+
+                    comics.filter(row=>historyMetadata(row.value,'comic').favorite).length};
+        },
+        async listMetadata(kind='image'){return (await scanStore(kind==='comic'?'comicHistory':'gallery')).map(row=>historyMetadata(row.value,kind));},
+        async putStyleImages(entries){
+            if(!Array.isArray(entries)||entries.some(([id,blob])=>typeof id!=='string'||!blob||typeof blob.arrayBuffer!=='function'))throw Error('参考原图格式无效。');
+            return operation('identityImages','readwrite',store=>{for(const [id,blob] of entries)store.put(blob,['style',id]);});
         },
         drop(id) {
             return operation('gallery', 'readwrite', store => store.delete(id));
@@ -216,6 +323,9 @@ export function pictureLibrary(host, name) {
         },
         putStyleImage(id,image) {
             return operation('identityImages','readwrite',store=>store.put(image,['style',id]));
+        },
+        removeStyleImage(id) {
+            return operation('identityImages','readwrite',store=>store.delete(['style',id]));
         },
         close() { database?.then(db => db.close()).catch(() => {}); }
     };

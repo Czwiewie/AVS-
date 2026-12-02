@@ -1,10 +1,11 @@
-import {comicSpec, drawComicPage} from './comics.js';
+import {comicSpec, drawComicPage, comicPageAsset, comicPageBlob} from './comics.js';
+import {sourceAt} from './scene.js';
 
-export function createComicHistory({host,field,library,confirm,download,writeDetails,changed,insert}) {
+export function createComicHistory({host,field,library,confirm,download,writeDetails,changed,insert,context,historyFilter=()=>({})}) {
     const {document,Option,URL} = host;
     const limit = 24;
     const covers = [];
-    let offset = 0, current, page = 0, loadVersion = 0, paintVersion = 0, managing = false;
+    let offset = 0, current, page = 0, loadVersion = 0, paintVersion = 0, managing = false,searchTimer,pendingFilter=false;
     const modal = () => field('comicLibrary');
     const status = text => { field('comicHistoryStatus').textContent = text; };
     function releaseCovers() {
@@ -31,6 +32,16 @@ export function createComicHistory({host,field,library,confirm,download,writeDet
         const spec = comicSpec(saved.record.layout,saved.record.pages);
         await drawComicPage(host,canvas,spec,number,saved.record.panels,id=>library.getComicArt(id));
         return canvas;
+    }
+    function originalFloor(saved) {
+        if (!context) return;
+        try {
+            const [key,,,text]=JSON.parse(saved.sourceKey);
+            const index=saved.record.sourceIndex ?? JSON.parse(key)[3];
+            if (!Number.isInteger(index)) return;
+            const source=sourceAt(context(),index);
+            if (source.key===key && source.text===text) return source.index;
+        } catch { /* The user can choose a floor in the current chat. */ }
     }
     function showPage() {
         const saved = current, number = page, version = ++paintVersion;
@@ -62,6 +73,8 @@ export function createComicHistory({host,field,library,confirm,download,writeDet
     function select(item,keepPage) {
         current = item;
         field('comicHistoryDetail').hidden = !item;
+        field('comicFavorite').disabled=!item || managing;
+        field('comicFavorite').textContent=item?.record?.favorite?'取消收藏':'收藏';
         if (!item) return;
         const {record} = item;
         const spec = comicSpec(record.layout,record.pages);
@@ -76,7 +89,7 @@ export function createComicHistory({host,field,library,confirm,download,writeDet
         const request = ++loadVersion;
         status('读取漫画库…');
         try {
-            const {rows,more} = await library.listHistory('comic',offset,limit);
+            const {rows,more} = await library.listHistory('comic',offset,limit,historyFilter());
             if (!modal().open || request!==loadVersion) return;
             if (!rows.length && offset) { offset=Math.max(0,offset-limit); return refresh(); }
             const buttons = rows.map(item=>{
@@ -117,9 +130,13 @@ export function createComicHistory({host,field,library,confirm,download,writeDet
     async function manage(action) {
         if (!current || managing) return;
         managing = true;
+        field('comicFavorite').disabled=true;
         try { await action(current); }
         catch(error) { if (modal().open) status(error.message); }
-        finally { managing = false; }
+        finally {
+            managing = false;field('comicFavorite').disabled=!current;
+            if(pendingFilter){pendingFilter=false;offset=0;if(modal().open)void refresh();}
+        }
     }
     function bind() {
         field('closeComicLibrary').onclick = () => modal().close();
@@ -129,6 +146,8 @@ export function createComicHistory({host,field,library,confirm,download,writeDet
             void refresh();
         };
         modal().addEventListener('close',()=>{
+            clearTimeout(searchTimer);
+            pendingFilter=false;
             loadVersion++; paintVersion++;
             current=undefined;
             field('comicHistoryCards').replaceChildren();
@@ -137,24 +156,33 @@ export function createComicHistory({host,field,library,confirm,download,writeDet
         });
         field('comicHistoryPrev').onclick = () => { if (!managing) { offset=Math.max(0,offset-limit); void refresh(); } };
         field('comicHistoryNext').onclick = () => { if (!managing) { offset+=limit; void refresh(); } };
+        const filterChanged=()=>{if(managing){pendingFilter=true;return;}clearTimeout(searchTimer);offset=0;void refresh();};
+        for(const name of ['comicHistoryScope','comicHistorySearch','comicHistoryFavorites'])field(name).onchange=filterChanged;
+        field('comicHistorySearch').oninput=()=>{
+            clearTimeout(searchTimer);searchTimer=setTimeout(()=>{if(modal().open)filterChanged();},180);
+        };
+        field('comicFavorite').onclick=()=>manage(async saved=>{
+            const favorite=!saved.record.favorite;
+            await library.setFavorite('comic',saved.id,favorite);
+            changed?.();await refresh();
+            if(modal().open)status(favorite?'已收藏这部漫画。':'已取消收藏。');
+        });
         field('comicHistoryPage').onchange = () => { page=Number(field('comicHistoryPage').value); showPage(); };
         field('comicHistoryPanel').onchange = chooseVersion;
         field('comicHistoryVersion').onchange = showMetadata;
         field('comicHistoryBack').onclick = () => field('comicHistoryCards').scrollIntoView({block:'start'});
         field('comicHistoryDownload').onclick = () => manage(async saved=>{
             const number = page;
-            const canvas = await pageCanvas(saved,number);
-            const blob = await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
-            if (!blob) throw Error('浏览器未能导出 PNG。');
+            const spec=comicSpec(saved.record.layout,saved.record.pages);
+            const blob=await comicPageBlob(host,spec,number,saved.record.panels,id=>library.getComicArt(id));
             const title = (saved.record.title || 'AVS-comic').replace(/[\\/:*?"<>|]/g,'_');
             download(blob,title+'-第'+(number+1)+'页.png');
         });
         field('comicHistoryInsert').onclick = () => manage(saved=>{
             const number=page, label=(saved.record.title || '漫画')+' · 第 '+(number+1)+' 页';
-            insert({label,asset:'comic:'+saved.id+':'+number,load:async()=>{
-                const canvas=await pageCanvas(saved,number);
-                return new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
-            }});
+            const spec=comicSpec(saved.record.layout,saved.record.pages);
+            insert({label,asset:comicPageAsset(saved.record,number,saved.id),floor:originalFloor(saved),
+                load:()=>comicPageBlob(host,spec,number,saved.record.panels,id=>library.getComicArt(id))});
         });
         field('comicHistoryRename').onsubmit = event => {
             event.preventDefault();
@@ -182,5 +210,5 @@ export function createComicHistory({host,field,library,confirm,download,writeDet
             await refresh();
         });
     }
-    return {bind,close() { if (modal()?.open) modal().close(); releaseCovers(); }};
+    return {bind,refresh,close() { clearTimeout(searchTimer);if (modal()?.open) modal().close(); releaseCovers(); }};
 }
